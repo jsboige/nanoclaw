@@ -153,8 +153,7 @@ async function rows(): Promise<string[]> {
  * follows the platform the test runs on, so the feature stays covered on
  * both instead of being pinned to one convention.
  */
-const msgId = (baseId: string): string =>
-  process.platform === 'win32' ? `${baseId}_ag-1` : `${baseId}:ag-1`;
+const msgId = (baseId: string): string => (process.platform === 'win32' ? `${baseId}_ag-1` : `${baseId}:ag-1`);
 
 beforeEach(async () => {
   providers.first = async () => [];
