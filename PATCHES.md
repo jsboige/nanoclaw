@@ -26,6 +26,17 @@ Upstream's headline changes in this range: the **approval-card** family (~25 com
 
 **Local validation.** `format:check`, `tsc --noEmit` (host), `tsc --noEmit` (container), `skill-pins:check`, `mailbox-model:check`, `slash-command:check`, `stdin-json:check` → all green; container `bun test --isolate` → **736 pass / 63 skip / 0 fail** (799 tests, 69 files; local Bun 1.3.13, CI runs 1.4.4).
 
+**Host suite on Windows is red by construction — A/B against `main` (`223a1038`).** The full host suite fails on Windows (108 files / 649 tests): POSIX fixtures, symlink `EPERM`, mode bits, `getuid`, process signals, and PATCH #13's `_` NTFS separator. To prove the merge adds nothing, the 109 failing files were re-run **on `main`** in a second worktree: **88 of the 97 existing files fail there too** (464 tests) — the noise is pre-existing. The 9 deltas were then re-run **in isolation** in the merge worktree:
+
+| Delta | Verdict |
+|---|---|
+| 6 files (telegram-flow, telegram-pre-step, portal, install-slug, migrate-openclaw-vault, …) | **flaky under load** — 5 s timeouts in the full run, green in isolation |
+| `setup/service-docker-group.test.ts` (7) | upstream's new `ensureUserLinger(process.getuid()…)` (`setup/service.ts:603`) — `getuid` does not exist on Windows; it is the systemd path, which this install never takes (NSSM) |
+| `.claude/skills/add-onecli/scripts/readiness.test.ts` (5) | the test stubs `onecli` as a `#!/bin/sh` script in a fake `PATH`; Windows cannot exec it, so the setup script prints nothing |
+| `src/cli/resources/groups.test.ts` (3) | the mocked `DATA_DIR` is the POSIX literal `/tmp/…`; on Windows `expandPath` prefixes the drive (`D:\tmp\…`) while the policy root stays drive-less (`\tmp\…`), so the comparison misses. **Not a production gap**: with the install's real paths (`D:\nanoclaw\data\…`), `classRequiredByPath` returns `gateway-trust` and `identity-material`, a child of the trust root still returns `gateway-trust`, and an unrelated path stays allowed — measured 03/12 |
+
+The 12 upstream test files new in this range were classified the same way (symlink `EPERM`, `getuid`, mode bits, `SIGTERM`, the POSIX `docker` stub, `killOrphanedProcesses` without a `ps` table) plus PATCH #13's separator. One of them puts a `#!/bin/sh` `docker` stub on `PATH`, which Windows cannot exec — so it talks to the real Docker daemon; it left **no** image, container or build behind (checked).
+
 ### OneCLI: the applied provider copy stays at the v2.4.0 generation (gated on the gateway upgrade)
 
 The fork applies the `/add-onecli` skill's payload into `src/gateway-providers/` (`installed.ts` imports `./onecli.js`). The **applied** copy is the v2.4.0-era provider plus `#33`; upstream rewrote the payload since (`onecli.ts` 276 diff lines, `onecli.test.ts` 707, `onecli-files.ts` 16, `onecli-files.test.ts` 6). The earlier claim that "payload↔src are byte-identical modulo `#33`" held at the v2.4.0 sync only: the 11/11 sync re-ported `#33` into the payload but did not refresh the applied copy.
