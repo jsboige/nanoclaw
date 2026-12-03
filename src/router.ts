@@ -718,14 +718,20 @@ async function deliverToAgent(
  * collide across sessions (or, more subtly, within one session if re-routed
  * after a retry). Namespace by agent_group_id to keep ids unique per session.
  *
- * Patch (overlay #13, see PATCHES.md): use '_' instead of ':' as separator,
- * and replace any ':' coming from `baseId`. Telegram's `message.id` is
- * `${chatId}:${msgId}` already, and the resulting id is consumed as a
- * filesystem directory name in `session-manager.ts:extractAttachmentFiles`.
- * On Windows NTFS, ':' is reserved (drive prefix + alternate data streams),
- * so `mkdirSync(inbox/<id>)` fails with ENOENT and crashes inbound routing.
+ * Patch (overlay #13, see PATCHES.md §13): on Windows, use '_' instead of ':'
+ * as separator, and replace any ':' coming from `baseId`. Telegram's
+ * `message.id` is `${chatId}:${msgId}` already, and the resulting id is
+ * consumed as a filesystem directory name in
+ * `session-manager.ts:extractAttachmentFiles`. On Windows NTFS, ':' is
+ * reserved (drive prefix + alternate data streams), so `mkdirSync(inbox/<id>)`
+ * fails with ENOENT and crashes inbound routing.
+ *
+ * The divergence is Windows-only (PATCHES.md §13: "NTFS filename rule, native
+ * Windows only"), so every other platform keeps upstream's ':' separator and
+ * upstream's ids — and the tests that assert them — stay valid there.
  */
 function messageIdForAgent(baseId: string | undefined, agentGroupId: string): string {
   const id = baseId && baseId.length > 0 ? baseId : generateId();
-  return `${id}_${agentGroupId}`.replace(/:/g, '_');
+  if (process.platform === 'win32') return `${id}_${agentGroupId}`.replace(/:/g, '_');
+  return `${id}:${agentGroupId}`;
 }

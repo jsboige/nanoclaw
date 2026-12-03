@@ -144,6 +144,18 @@ async function rows(): Promise<string[]> {
   return (await stored()).map((r) => r.block?.tag ?? r.id);
 }
 
+/**
+ * The per-agent message id the host writes for `baseId`.
+ *
+ * Patch (overlay #13, see PATCHES.md §13): Windows namespaces the id with '_'
+ * and sanitizes ':' out of the base id (NTFS reserves ':' in file names);
+ * every other platform keeps upstream's ':' separator. The expectation
+ * follows the platform the test runs on, so the feature stays covered on
+ * both instead of being pinned to one convention.
+ */
+const msgId = (baseId: string): string =>
+  process.platform === 'win32' ? `${baseId}_ag-1` : `${baseId}:ag-1`;
+
 beforeEach(async () => {
   providers.first = async () => [];
   providers.second = async () => [];
@@ -198,7 +210,7 @@ describe('wake context', () => {
     await send('m1', 5);
 
     expect(calls).toEqual({ first: 1, second: 1 });
-    expect(await rows()).toEqual(['m1:ag-1']);
+    expect(await rows()).toEqual([msgId('m1')]);
   });
 
   it('writes each block as one row before the message, in the order providers registered', async () => {
@@ -207,7 +219,7 @@ describe('wake context', () => {
 
     await send('m1', 5);
 
-    expect(await rows()).toEqual(['alpha', 'beta', 'm1:ag-1']);
+    expect(await rows()).toEqual(['alpha', 'beta', msgId('m1')]);
   });
 
   it('lets a slow provider cost neither the message nor another block; its block follows, and it is not run again meanwhile', async () => {
@@ -217,14 +229,14 @@ describe('wake context', () => {
     providers.second = async () => [block('b', 'beta', 'on time')];
 
     await gatherWakeContext(await input('m2'), 50);
-    expect(await rows()).toEqual(['m1:ag-1', 'beta']);
+    expect(await rows()).toEqual([msgId('m1'), 'beta']);
 
     await gatherWakeContext(await input('m3'), 50);
     expect(calls.first).toBe(2); // the wake of m1, then m2; skipped for m3 while still running
 
     finish([block('a', 'alpha', 'late')]);
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(await rows()).toEqual(['m1:ag-1', 'beta', 'beta', 'alpha']);
+    expect(await rows()).toEqual([msgId('m1'), 'beta', 'beta', 'alpha']);
   });
 
   it('writes a later message after an earlier one still waiting for its context', async () => {
@@ -239,7 +251,7 @@ describe('wake context', () => {
     await send('m2', 6);
     await first;
 
-    expect(await rows()).toEqual(['alpha', 'm1:ag-1', 'm2:ag-1']);
+    expect(await rows()).toEqual(['alpha', msgId('m1'), msgId('m2')]);
   });
 
   it("lets the session's next message through when an earlier one leaves before its write", async () => {
@@ -249,7 +261,7 @@ describe('wake context', () => {
 
     await send('m2', 6);
 
-    expect(await rows()).toEqual(['m2:ag-1']);
+    expect(await rows()).toEqual([msgId('m2')]);
   });
 
   it("stores only the block's contract: a line's raw or any other extra field never reaches the row, and a malformed block or line costs only itself", async () => {
@@ -294,7 +306,7 @@ describe('wake context', () => {
     await send('m1', 5, '/mycmd hello');
 
     expect(calls.first).toBe(0);
-    expect(await rows()).toEqual(['m1:ag-1']);
+    expect(await rows()).toEqual([msgId('m1')]);
   });
 
   it("keeps two providers' blocks apart even when they use the same key", async () => {
@@ -303,7 +315,7 @@ describe('wake context', () => {
 
     await send('m1', 5);
 
-    expect(await rows()).toEqual(['alpha', 'beta', 'm1:ag-1']);
+    expect(await rows()).toEqual(['alpha', 'beta', msgId('m1')]);
   });
 
   it('keeps one provider failing, at once or later, from costing the other its block', async () => {
@@ -318,7 +330,7 @@ describe('wake context', () => {
     };
     await gatherWakeContext(await input('m2'));
 
-    expect(await rows()).toEqual(['beta', 'm1:ag-1', 'beta']);
+    expect(await rows()).toEqual(['beta', msgId('m1'), 'beta']);
   });
 
   it('writes a block once per message, and drops a block whose tag could carry markup', async () => {
@@ -329,6 +341,6 @@ describe('wake context', () => {
     await gatherWakeContext(await input('m2'));
     await gatherWakeContext(await input('m2'));
 
-    expect(await rows()).toEqual(['m1:ag-1', 'alpha']);
+    expect(await rows()).toEqual([msgId('m1'), 'alpha']);
   });
 });
