@@ -2,7 +2,41 @@
 
 Minimal `src/` and `container/` patches applied on top of upstream v2. Every entry includes its commit hash, reason, and exit condition. Target: ≤ 10 active patches at any time. Monthly review removes those whose exit condition is satisfied.
 
-Baseline: upstream `upstream/main` @ `dbdca4ba` (2026-11-11 sync, 236 commits behind at fetch; package identifies as `nanoclaw@2026.11.0-beta.1`; tag `v2026.11.0-beta.1` seen). Previous baseline was the `v2.4.0` tag (sync 2026-10-05); before that `6656b326` (v2.3.0, 2026-09-08); `48347e11` (v2.2.0, 2026-08-14); `743e32df` (v2.1.54, 2026-08-08). Fork-main rollback tags: `pre-sync-v230-0b87f966`, and a fresh `pre-sync-<date>` tag is stamped at each merge time.
+Baseline: upstream `upstream/main` @ `2867883a` (2026-12-03 sync, 138 commits past the previous baseline; upstream's stable tag `v2026.11.0` plus 22 commits; the package identifies as `nanoclaw@2026.11.0`). Previous baseline was `dbdca4ba` (2026-11-11 sync); before that the `v2.4.0` tag (sync 2026-10-05); `6656b326` (v2.3.0, 2026-09-08); `48347e11` (v2.2.0, 2026-08-14); `743e32df` (v2.1.54, 2026-08-08). Fork-main rollback tags: `pre-sync-v230-0b87f966`, `pre-sync-v240-a4a414ed`, `pre-sync-v2026110-223a1038` (this sync), and a fresh `pre-sync-<version>-<sha>` tag is stamped at each merge time.
+
+## Sync notes — `dbdca4ba` → upstream/main `2867883a` (2026-12-03; 138 commits, 5 conflicted files)
+
+Upstream's headline changes in this range: the **approval-card** family (~25 commits — the full action is always shown, long titles and cards split into parts, every click resolved exactly once, cards escaped per adapter, `omittedDetails` after the sixth detail); **`NANOCLAW_INSTALL_ID`** in the service and image names (setup retires the previous service when the install id changes); **OneCLI's database gets its own password** (#4439) with a refused change surfaced and `~/.onecli` mounts blocked (#4471); **agent-runner hardening** (never block or follow links on the Claude `settings.json` #4300, escape payloads embedded in composed prompt blocks #3717, start fresh when the stored session's transcript is gone #4379); **mailbox / wake-context** (one task payload per recurring series #4245, wake-context extension points #4435); **docker-driver** (wait out an in-flight `--rm` auto-removal on stop #4057, rebuild a group's image when the image under it changes #4431, reject extra mounts of protected paths #4377); **chat-sdk** (resume a split reply at the part that failed #4419, warn when a queued inbound message is lost #4364, never split an emoji #4363); **router** (stop holding sticky follow-ups behind a pending command gate #4335).
+
+**Conflicts resolved (5 files).**
+
+- `src/drivers/fake-cli.ts` — union: upstream's `once` (a scripted response consumed after its first use) **plus** the fork's `run` (a per-call response factory) and `beforeRun` (a latency hook the fork's tests drive).
+- `src/container-runner.ts` — upstream's `passthroughEnv` import **and** the fork's `getAllContainerConfigs` / `getContainerConfig` imports; both sides are needed.
+- `package.json` — upstream's dependency set **plus** the fork's four (`@chat-adapter/telegram` 4.41.1 for `src/channels/telegram.ts`; `@onecli-sh/sdk` 2.2.1 for the applied provider — the skill's own `nc:dep` pin; `pg` for the fork-only `src/roosync-inbox-standalone.ts`; `@types/pg`), `cron-parser` kept. The upstream lockfile was taken, then `pnpm install --lockfile-only` added exactly those four at their previous exact versions (+161 lines, no version drift).
+- `.github/workflows/registry-skills.yml` — upstream's action pins kept (`actions/checkout@3d3c42e5` v7.0.1, `pnpm/action-setup@73e46992` v6.1.1) **plus** the fork's "Add the registry remote" step and `ref: ${{ inputs.core_sha || github.sha }}`: the fork's `origin` carries no registry branch, and upstream's `resolveRegistryRemote` scans the configured remotes.
+
+**Test adaptations (upstream-owned files, fork markers added).**
+
+- `container/agent-runner/src/providers/claude.memory-hook.test.ts` — two upstream tests are POSIX-only (a FIFO `settings.json`; a symlinked one: `fs.symlinkSync` needs a privilege the Windows account does not hold). Both are now `it.skipIf(process.platform === 'win32')`; the behaviour stays covered on the Linux CI runner.
+- `container/agent-runner/src/poll-loop.missing-transcript.test.ts` (upstream #4379) — the fake SDK did not write the session transcript, so the fork's mid-life rotation (`#41`) read "transcript not found" and dropped the fresh continuation before the next turn could resume it. The fake now writes the `.jsonl` the real SDK leaves behind.
+
+**Container dependencies.** `@anthropic-ai/claude-agent-sdk` 0.3.321 → 0.3.325 and `@anthropic-ai/sdk` 0.108.0 → **1.7.0** (a major bump), `@types/bun` 1.1.0 → 1.4.4, `@types/node` 22.10.7 → 22.20.5; the container's `bun.lock` follows upstream verbatim. These live in the image, so **the agent image must be rebuilt** for the bump to take effect.
+
+**Node: no gap.** Upstream's `engines` stays `node >=22`; the host runs 24.14.1. (The "24.22.1 minimum" hypothesis that surfaced during preflight came from a test fixture — `setup/lib/node-path-order.test.ts` fakes a `node` binary of that version — not from a requirement.)
+
+**Local validation.** `format:check`, `tsc --noEmit` (host), `tsc --noEmit` (container), `skill-pins:check`, `mailbox-model:check`, `slash-command:check`, `stdin-json:check` → all green; container `bun test --isolate` → **736 pass / 63 skip / 0 fail** (799 tests, 69 files; local Bun 1.3.13, CI runs 1.4.4).
+
+### OneCLI: the applied provider copy stays at the v2.4.0 generation (gated on the gateway upgrade)
+
+The fork applies the `/add-onecli` skill's payload into `src/gateway-providers/` (`installed.ts` imports `./onecli.js`). The **applied** copy is the v2.4.0-era provider plus `#33`; upstream rewrote the payload since (`onecli.ts` 276 diff lines, `onecli.test.ts` 707, `onecli-files.ts` 16, `onecli-files.test.ts` 6). The earlier claim that "payload↔src are byte-identical modulo `#33`" held at the v2.4.0 sync only: the 11/11 sync re-ported `#33` into the payload but did not refresh the applied copy.
+
+**The refresh is deliberately deferred.** Upstream's new provider calls `grantProviderCredentials` on every agent setup and rethrows any failure (`OneCLI: could not grant the <provider> model credential to agent group <id>`), so a gateway without the grants API fails **every** spawn. That API landed in OneCLI 1.44, and upstream's support statement is the pin exactly: `onecli-gateway` 1.45.0 (`versions.json`). Measured on this install: the gateway serves `ghcr.io/onecli/onecli:latest` (image built 2026-06-16), `/v1/health` answers `version:"unknown"` — upstream's guide puts `unknown` at 1.24–1.38 — the compose carries no `ONECLI_VERSION` pin, and `~/.onecli/.env` has no `POSTGRES_PASSWORD` (the hole upstream closed in #4439).
+
+The container guidance moves with it: upstream's new `onecli-gateway` skill describes `access_restricted` ("the service is connected **and attached to this agent**"), which is grants semantics and cannot occur on a pre-1.44 gateway in `all` mode. So the applied provider **and** the applied container guidance stay at the deployed generation.
+
+Only the documentation was refreshed: `docs/onecli-upgrades.md` (the applied copy was the v2.4.0 one and pointed at the root `versions.json` instead of the skill's). It is the guide the gateway upgrade has to follow.
+
+**Operational consequence.** Until the gateway moves to 1.45.0, **do not re-run `/add-onecli`, `/update-skills` or `/update-nanoclaw`** on this install: they copy the payload unconditionally and would land the grants-era provider on a pre-1.44 gateway. When the gateway upgrade happens, the applied set must be refreshed in the same gesture (the skill's `nc:copy` does it) or spawns break. The gateway move is a notable-consequence gesture on a shared credential gateway → escalated to the owner, not taken unilaterally.
 
 ## Sync notes — v2.4.0 → upstream/main (2026-11-11; 16 conflicted files, +52 160 / −5 455 at the staged intermediate)
 
