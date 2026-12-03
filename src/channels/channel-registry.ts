@@ -117,6 +117,7 @@ export function createChannelDeliveryAdapter(): ChannelDeliveryAdapter {
       content: string,
       files?: OutboundFile[],
       instance?: string,
+      deliveryId?: string,
     ): Promise<string | undefined> {
       const adapter = getChannelAdapterExact(instance ?? channelType);
       if (!adapter) {
@@ -131,7 +132,7 @@ export function createChannelDeliveryAdapter(): ChannelDeliveryAdapter {
         // through a sibling instance of the same platform.
         throw new MissingChannelAdapterError(channelType, instance);
       }
-      return adapter.deliver(platformId, threadId, { kind, content: JSON.parse(content), files });
+      return adapter.deliver(platformId, threadId, { kind, content: JSON.parse(content), files, deliveryId });
     },
     async setTyping(
       channelType: string,

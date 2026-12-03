@@ -11,6 +11,7 @@ import type { Cli, SupervisedProcess } from './cli.js';
 export interface FakeCall {
   args: string[];
   input?: string;
+  timeoutMs?: number;
   /** Position in one sequence shared with `start()`, so ordering is assertable. */
   seq: number;
 }
@@ -52,15 +53,27 @@ export class FakeCli implements Cli {
   /** Matched in order against the joined argv; first hit wins. */
   // `run` ([PATCH-myia #22] tests): dynamic per-call behavior for scripted
   // fail-N-times-then-succeed sequences static entries can't express.
-  responses: Array<{ match: RegExp; output?: string; throws?: Error | string; run?: () => string }> = [];
+  // `once` (upstream) consumes an entry after its first use.
+  responses: Array<{
+    match: RegExp;
+    output?: string;
+    throws?: Error | string;
+    once?: boolean;
+    run?: () => string;
+  }> = [];
+  /** Runs after a call is recorded and before a response is matched; tests use it to simulate call latency. */
+  beforeRun?: (args: string[]) => void;
 
   constructor(readonly bin = 'fake') {}
 
-  run(args: string[], opts?: { input?: string }): string {
-    this.calls.push({ args, input: opts?.input, seq: this.#seq++ });
+  run(args: string[], opts?: { input?: string; timeoutMs?: number }): string {
+    this.calls.push({ args, input: opts?.input, timeoutMs: opts?.timeoutMs, seq: this.#seq++ });
+    this.beforeRun?.(args);
     const joined = args.join(' ');
     for (const response of this.responses) {
       if (!response.match.test(joined)) continue;
+      // A `once` entry is consumed by its first use; later calls fall through.
+      if (response.once) this.responses.splice(this.responses.indexOf(response), 1);
       if (response.throws) {
         throw response.throws instanceof Error ? response.throws : new Error(response.throws);
       }

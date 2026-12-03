@@ -1,6 +1,6 @@
 # Overlay Strategy — minimizing drift from upstream
 
-**Status:** active since 2026-05-01 sync; most recent baseline upstream `6656b326` / v2.3.0 (2026-09-08).
+**Status:** active since 2026-05-01 sync; most recent baseline upstream `2867883a` / v2026.11.0 (2026-12-03 sync); previous baseline `dbdca4ba` / v2026.11.0-beta.1 (2026-11-11 sync), before that the `v2.4.0` tag (2026-10-05), `6656b326` / v2.3.0 (2026-09-08).
 
 ## Goal
 
