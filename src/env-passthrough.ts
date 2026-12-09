@@ -58,6 +58,18 @@ export function passthroughEnv(): Record<string, string> {
     env.CLAUDE_TRANSCRIPT_ROTATE_BYTES = process.env.CLAUDE_TRANSCRIPT_ROTATE_BYTES;
   }
 
+  // [PATCH-myia #53] Same gap as #38/#44, one var later: the agent-runner's
+  // stall watchdog reads NANOCLAW_STALL_TIMEOUT_MS from the container's env
+  // and falls back to a 240s default when absent. The 240s budget was shorter
+  // than the model provider's time-to-first-byte during the 2026-12-09
+  // z.ai/claudish slow path (sonnet-5-5 median 136-152s, max 316s), so the
+  // watchdog aborted healthy-but-slow turns and replayed the same batch
+  // forever. The operator override lives in .env; without this forward it
+  // never reached the container.
+  if (process.env.NANOCLAW_STALL_TIMEOUT_MS) {
+    env.NANOCLAW_STALL_TIMEOUT_MS = process.env.NANOCLAW_STALL_TIMEOUT_MS;
+  }
+
   // [PATCH-myia #39] Exempt internal hosts from the OneCLI HTTPS proxy. The
   // gateway's contribution injects HTTP(S)_PROXY=…@host.docker.internal:10255
   // + NODE_USE_ENV_PROXY=1 so the agent's *external* API calls route through

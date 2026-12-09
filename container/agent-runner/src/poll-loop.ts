@@ -78,8 +78,34 @@ const ACTIVE_POLL_INTERVAL_MS = 500;
 // below the genuine-hang backstops: the heartbeat tickle (PATCH #24), the
 // tool-stuck watchdog (PATCH #28, 5min) and the host absolute-ceiling (30min)
 // all still catch a truly wedged query.
-const STALL_TIMEOUT_MS = 240_000;
+//
+// [PATCH-myia #53] The budget is an operator override, read from the
+// container's own env. 240s is short when the model provider's time-to-first-
+// byte is not the provider's normal latency but a slow path: measured on
+// 2026-12-09, `claude-sonnet-5-5` served by the claudish sidecar went from a
+// 1-2s median to a 136-152s median (max 316s), and `glm-5.3` to 126-164s. A
+// first byte past 240s is exactly the abort this watchdog performs, so the
+// batch is reset to pending and replayed — forever, because the replay pays
+// the same latency. The watchdog was measuring the provider's slowness, not
+// a stall. `NANOCLAW_STALL_TIMEOUT_MS` lets the operator raise the budget
+// past the provider's own tail latency; the other backstops (heartbeat
+// tickle, tool-stuck watchdog, host absolute ceiling) still catch a truly
+// wedged query, so a larger budget does not open a hole.
+const DEFAULT_STALL_TIMEOUT_MS = 240_000;
 const STALL_CHECK_INTERVAL_MS = 5_000;
+
+/**
+ * Read the stall budget from the environment. A non-numeric, empty or
+ * out-of-range value is ignored (the default stands) rather than silently
+ * disabling the watchdog or setting it to something absurd.
+ */
+export function resolveStallTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.NANOCLAW_STALL_TIMEOUT_MS;
+  if (!raw) return DEFAULT_STALL_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 10_000 || parsed > 3_600_000) return DEFAULT_STALL_TIMEOUT_MS;
+  return parsed;
+}
 
 // [PATCH-myia #18b] Periodic SDK query refresh. After this much wall-clock
 // time on a single push-mode query, end gracefully after the next `result`
@@ -1115,6 +1141,9 @@ export async function processQuery(
   let queryContinuation: string | undefined;
   let mcpRegistryLost: { toolName: string; serverName: string } | undefined;
   let thrashCleared = false; // [PATCH-myia #42]
+  // [PATCH-myia #53] Stall budget for THIS query — resolved once so the env is
+  // read once per query, not once per 5s tick.
+  const stallTimeoutMs = resolveStallTimeoutMs();
   let done = false;
   let unwrappedNudged = false;
   // Once-per-turn guard for the task-run "<message> block was not delivered"
@@ -1268,7 +1297,8 @@ export async function processQuery(
   // the bot going silent mid-conversation with the host showing healthy
   // heartbeats. Combined with #25's `awaitingResult` flag as the watchdog
   // gate, this fires whenever we're expecting an SDK response and the
-  // event stream has gone quiet for STALL_TIMEOUT_MS.
+  // event stream has gone quiet for stallTimeoutMs (240s default, overridable
+  // via NANOCLAW_STALL_TIMEOUT_MS — [PATCH-myia #53]).
   let lastSdkEventAt: number = Date.now();
 
   // [PATCH-myia #27] Last `result` event timestamp. The idle-with-pending
@@ -1431,7 +1461,7 @@ export async function processQuery(
         awaitingResult = true;
         // [PATCH-myia #26] If the query was idle (no events) for a while
         // before this push, lastSdkEventAt is stale. Reset so the stall
-        // watchdog gives this new turn the full STALL_TIMEOUT_MS budget.
+        // watchdog gives this new turn the full stallTimeoutMs budget.
         lastSdkEventAt = Date.now();
       } catch (err) {
         // Without this catch the rejection escapes the void IIFE and Node
@@ -1495,11 +1525,12 @@ export async function processQuery(
     if (done || stalledAborted) return;
     if (!awaitingResult) return;
     const elapsed = Date.now() - lastSdkEventAt;
-    if (elapsed < STALL_TIMEOUT_MS) return;
+    if (elapsed < stallTimeoutMs) return;
 
     log(
       `STALL DETECTED: SDK silent for ${Math.round(elapsed / 1000)}s while awaiting result ` +
-        `(initial=${initialBatchIds.length}, pending-follow-ups=${pendingFollowUpAcks.length}). ` +
+        `(initial=${initialBatchIds.length}, pending-follow-ups=${pendingFollowUpAcks.length}, ` +
+        `budget=${Math.round(stallTimeoutMs / 1000)}s). ` +
         `Resetting claims and aborting query.`,
     );
     stalledAborted = true;

@@ -844,10 +844,57 @@ describe('OneCLI gateway package', () => {
     second.onUnavailable?.(unavailable);
 
     expect(vi.getTimerCount()).toBe(1);
+    // [PATCH-myia #53] Two consecutive failures alone must NOT tear the
+    // sessions down — the monitor keeps probing.
     await vi.advanceTimersByTimeAsync(5_000);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(unavailable).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(unavailable).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+    // The third consecutive failure declares the gateway unavailable to every
+    // live lease and stops the monitor.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(unavailable).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
+
+    firstController.abort();
+    secondController.abort();
+    fetchMock.mockRestore();
+  });
+
+  it('a successful probe resets the health failure streak, so a blip never tears sessions down', async () => {
+    vi.useFakeTimers();
+    let fail = true;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      if (fail) throw new Error('blip');
+      return new Response('{}', { status: 200 });
+    });
+    const firstController = new AbortController();
+    const secondController = new AbortController();
+    const first = await provider.sessions.ensure(input('s1'), firstController.signal);
+    const second = await provider.sessions.ensure(input('s2'), secondController.signal);
+    const unavailable = vi.fn();
+    first.onUnavailable?.(unavailable);
+    second.onUnavailable?.(unavailable);
+
+    // Failure 1, then a success resets the streak.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fail = false;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(unavailable).not.toHaveBeenCalled();
+    // Two more consecutive failures after the reset: still below threshold.
+    fail = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(unavailable).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
 
     firstController.abort();
     secondController.abort();
