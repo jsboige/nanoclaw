@@ -12,7 +12,7 @@ import {
 } from './formatter.js';
 // [PATCH-myia #28] evaluateToolStuckBudget, [PATCH-myia #35] evaluateStaleRetryCap,
 // [PATCH-myia #40] isProviderStatusNoise, [PATCH-myia #41] evaluateMidLifeRotation,
-// [PATCH-myia #52] evaluateBatchBoundaryRotation
+// [PATCH-myia #52] evaluateBatchBoundaryRotation, [PATCH-myia #53] resolveStallTimeoutMs
 import {
   evaluateBatchBoundaryRotation,
   evaluateMidLifeRotation,
@@ -21,6 +21,7 @@ import {
   isCorruptionError,
   isProviderStatusNoise,
   processQuery,
+  resolveStallTimeoutMs,
 } from './poll-loop.js';
 import { MockProvider } from './providers/mock.js';
 import type { AgentQuery, ProviderEvent, ProviderExchange } from './providers/types.js';
@@ -1096,6 +1097,41 @@ describe('[PATCH-myia #52] evaluateBatchBoundaryRotation', () => {
       },
     });
     expect(seen).toBe('sess-live-456');
+  });
+});
+
+// [PATCH-myia #53] The stall budget is an operator override. 240s is short
+// when the provider's time-to-first-byte sits in its slow path (measured
+// 2026-12-09: sonnet-5-5 median 136-152s, max 316s) — the watchdog then
+// aborts healthy-but-slow turns and replays the same batch forever.
+describe('[PATCH-myia #53] resolveStallTimeoutMs', () => {
+  it('defaults to 240s when the env var is absent', () => {
+    expect(resolveStallTimeoutMs({} as NodeJS.ProcessEnv)).toBe(240_000);
+  });
+
+  it('honours an operator override', () => {
+    expect(resolveStallTimeoutMs({ NANOCLAW_STALL_TIMEOUT_MS: '900000' } as NodeJS.ProcessEnv)).toBe(900_000);
+  });
+
+  it('ignores an empty value', () => {
+    expect(resolveStallTimeoutMs({ NANOCLAW_STALL_TIMEOUT_MS: '' } as NodeJS.ProcessEnv)).toBe(240_000);
+  });
+
+  it('ignores a non-numeric value', () => {
+    expect(resolveStallTimeoutMs({ NANOCLAW_STALL_TIMEOUT_MS: 'soon' } as NodeJS.ProcessEnv)).toBe(240_000);
+  });
+
+  it('ignores a value below the floor (a watchdog must never be disabled by a typo)', () => {
+    expect(resolveStallTimeoutMs({ NANOCLAW_STALL_TIMEOUT_MS: '5000' } as NodeJS.ProcessEnv)).toBe(240_000);
+  });
+
+  it('ignores a value above the ceiling', () => {
+    expect(resolveStallTimeoutMs({ NANOCLAW_STALL_TIMEOUT_MS: '7200000' } as NodeJS.ProcessEnv)).toBe(240_000);
+  });
+
+  it('accepts the floor and the ceiling themselves', () => {
+    expect(resolveStallTimeoutMs({ NANOCLAW_STALL_TIMEOUT_MS: '10000' } as NodeJS.ProcessEnv)).toBe(10_000);
+    expect(resolveStallTimeoutMs({ NANOCLAW_STALL_TIMEOUT_MS: '3600000' } as NodeJS.ProcessEnv)).toBe(3_600_000);
   });
 });
 

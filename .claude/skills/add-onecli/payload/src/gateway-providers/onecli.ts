@@ -112,6 +112,18 @@ async function retryOnTransientRuntimeError<T>(
 const liveLeases = new Set<{ unavailable?: string; notify?: (reason: string) => void }>();
 let healthTimer: NodeJS.Timeout | null = null;
 let probing = false;
+// [PATCH-myia #53] Consecutive health-probe failures before the gateway is
+// declared unavailable. A single failed probe (socket blip, 5s timeout under
+// load, one dropped poll) used to mark the gateway down immediately and kill
+// every live session container; the containers come back on the next message,
+// but the mid-flight turn is lost and the bot restarts for nothing. The
+// 2026-12-09 record on this install: ~33 flapping episodes auto-recovered by
+// the next probe, plus 16:09Z where ONE failed probe stopped two containers.
+// Three consecutive failures (~15s of continuous unreachability) still fail
+// closed, so a real outage is caught within one poll cycle of the old code;
+// a transient blip no longer costs a session.
+let healthFailureStreak = 0;
+const HEALTH_FAILURE_THRESHOLD = 3;
 
 type OneCLIContribution = Omit<GatewayContribution, 'networkAccess'>;
 type GatewayMount = NonNullable<GatewayContribution['mounts']>[number];
@@ -191,6 +203,9 @@ export function withProviderEnv(contribution: OneCLIContribution, baseUrl = anth
 function stopHealthMonitor(): void {
   if (healthTimer) clearInterval(healthTimer);
   healthTimer = null;
+  // [PATCH-myia #53] A stopped monitor means a fresh lease re-arms it; the
+  // failure streak must not survive into the new monitor's first probe.
+  healthFailureStreak = 0;
 }
 
 async function probeHealth(): Promise<void> {
@@ -199,9 +214,23 @@ async function probeHealth(): Promise<void> {
   try {
     const response = await fetch(healthUrl, { signal: AbortSignal.timeout(5_000) });
     if (!response.ok) throw new Error(`status ${response.status}`);
+    // [PATCH-myia #53] Any success proves the gateway answers again.
+    healthFailureStreak = 0;
   } catch (err) {
+    // [PATCH-myia #53] Debounce: count the failure, only declare the gateway
+    // unavailable (and tear down sessions) once the streak crosses the
+    // threshold. Below it, keep probing — the next interval may recover.
+    healthFailureStreak += 1;
+    if (healthFailureStreak < HEALTH_FAILURE_THRESHOLD) {
+      log.warn('OneCLI gateway health probe failed; continuing to monitor', {
+        streak: healthFailureStreak,
+        threshold: HEALTH_FAILURE_THRESHOLD,
+        err,
+      });
+      return;
+    }
     const reason = 'OneCLI gateway unavailable';
-    log.error(reason, { err });
+    log.error(reason, { err, streak: healthFailureStreak });
     stopHealthMonitor();
     for (const lease of liveLeases) {
       lease.unavailable = reason;
