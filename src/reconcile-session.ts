@@ -41,7 +41,14 @@ import { getAgentGroup } from './db/agent-groups.js';
 import { ABSOLUTE_CEILING_MS_RAW, CLAIM_STUCK_MS_RAW } from './config.js';
 import { log } from './log.js';
 import { heartbeatPath, withExistingMailboxSession } from './session-manager.js';
-import { getContainerStartedAtMs, isContainerRunning, killContainer } from './container-runner.js';
+import {
+  getContainerStartedAtMs,
+  hasUnadoptedRunningContainer,
+  isContainerRunning,
+  killContainer,
+} from './container-runner.js';
+import { outboundDbPath } from './mailbox/sqlite/paths.js';
+import { isTransientSqliteReadonlyError, replayOrphanedOutboundJournal } from './mailbox/sqlite/session-db.js';
 import { requestWake } from './request-wake.js';
 import type { Session } from './types.js';
 import type { ContainerState, InboundMailbox, OutboundMailbox } from './mailbox/index.js';
@@ -212,12 +219,145 @@ export function shouldCloseTaskSession(
   return isTaskThread(threadId) && !containerRunning && liveTaskCount === 0;
 }
 
+/**
+ * [PATCH-myia #54] One grace for the orphaned-journal replay, applied to both
+ * pieces of evidence that no writer is alive (see decideJournalRecovery):
+ *
+ *   - heartbeat age: the runner tickles the heartbeat every 15 s while a query
+ *     is active (and on every idle poll until its 2 h keep-alive budget is
+ *     spent), so 90 s = 6× the tickle interval, wide enough to absorb VM↔host
+ *     clock skew and the poll cadence of an idle container. A heartbeating
+ *     container is therefore always deferred; a container stalled between its
+ *     first claim and its first tickle is covered by fence 3.
+ *   - failure persistence: the read-only failure must have lasted longer than
+ *     this, measured on the HOST clock alone (first failure of the streak vs
+ *     now). A commit by a live writer lasts milliseconds and leaves no journal
+ *     behind once it commits, so a failure still observed a grace later is not
+ *     that race (the 2026-12-07 orphan was observed continuously for hours).
+ *
+ * Same value as CONTAINER_DOWN_GRACE_MS: the evidence the voie-B reset needs
+ * ("the container is actually gone") is the evidence the replay needs.
+ */
+export const JOURNAL_RECOVERY_GRACE_MS = 90 * 1000;
+
+export type JournalRecoveryDecision =
+  /** The writer is provably gone and the failure persisted: replay the journal. */
+  | 'recover'
+  /** The registry (or the unadopted-survivor fence) reports a live container — first fence. */
+  | 'defer-container-running'
+  /** Registry negative but the heartbeat is fresh: the registry false-negative shape. */
+  | 'defer-fresh-heartbeat'
+  /** Registry negative, heartbeat stale, but this failure is too recent to outlive a commit. */
+  | 'defer-failure-not-persistent';
+
+/**
+ * [PATCH-myia #54] Pure decision for `replayOrphanedOutboundJournal`. The host
+ * may take the outbound writer role only when the real writer is provably
+ * gone, which needs ALL of:
+ *
+ *   1. no container is registered for the session, and none is waiting to be
+ *      adopted (a surviving container the host could not claim-fence is alive
+ *      yet deliberately unregistered — see hasUnadoptedRunningContainer);
+ *   2. the heartbeat file is stale (or absent) — a registry-negative probe with
+ *      a fresh heartbeat is the registry false-negative case (host restarted
+ *      while the container survived, adoption race — same hazard
+ *      decideContainerDownReset guards);
+ *   3. the read-only failure has persisted across the grace. Fences 1–2 say no
+ *      container is heartbeating; a container that was idle past its
+ *      keep-alive and is waking can be writing for up to 15 s before its first
+ *      tickle, and its commit looks exactly like an orphaned journal from the
+ *      read-only side. A commit lasts milliseconds; a failure still observed a
+ *      grace later has outlived every such commit.
+ *
+ * Residual, stated rather than hidden: SQLite locks do not cross the Docker
+ * Desktop mount, so a writer that outlives all three fences — live, unregistered
+ * (or awaiting adoption), not heartbeating, with a failure lasting over 90 s —
+ * could still be mid-commit when the rollback runs. No such writer is known;
+ * the fences are exactly the conditions that exclude every known shape.
+ * Everything the rollback touches is a pre-transaction page image: with a dead
+ * writer the result is the last committed state (proved by the killed-writer
+ * test).
+ *
+ * Inputs are deterministic; the streak map and mailbox reads stay in the caller.
+ */
+export function decideJournalRecovery(args: {
+  now: number;
+  /** The registry's answer, OR the unadopted-survivor fence (the caller folds them). */
+  containerRunning: boolean;
+  /** Age of the session heartbeat file in ms; null when no heartbeat file exists. */
+  heartbeatAgeMs: number | null;
+  /** Time of the FIRST read-only failure of the current streak; null when this pass is the first. */
+  firstFailureAtMs: number | null;
+}): JournalRecoveryDecision {
+  if (args.containerRunning) return 'defer-container-running';
+  // Same boundary convention as decideContainerDownReset: an age must EXCEED
+  // the guard — a heartbeat exactly at it is still treated as fresh (a
+  // negative age, container clock ahead of the host, likewise).
+  if (args.heartbeatAgeMs !== null && args.heartbeatAgeMs <= JOURNAL_RECOVERY_GRACE_MS) {
+    return 'defer-fresh-heartbeat';
+  }
+  // Likewise the persistence: it must EXCEED the grace. A first-failure stamp
+  // in the future (host clock moved back) never satisfies it.
+  if (args.firstFailureAtMs === null || args.now - args.firstFailureAtMs <= JOURNAL_RECOVERY_GRACE_MS) {
+    return 'defer-failure-not-persistent';
+  }
+  return 'recover';
+}
+
+/**
+ * [PATCH-myia #54] SessionId → host-clock time of the first read-only failure
+ * of the current streak. Armed by any read-only failure of the mailbox pass,
+ * cleared by any successful pass (and when the session goes away), so a lone
+ * transient failure — the PATCH #15 race against a live writer — never carries
+ * over into a later one. Access through the test seams below.
+ */
+const readonlyFailSince = new Map<string, number>();
+
+/** Test seam: clear the read-only failure streak between tests. */
+export function _resetJournalRecoveryTrackingForTesting(): void {
+  readonlyFailSince.clear();
+}
+
+/** Test seam: when the current failure streak was first observed; null when none is armed. */
+export function _readonlyFailureSinceForTesting(sessionId: string): number | null {
+  return readonlyFailSince.get(sessionId) ?? null;
+}
+
+/**
+ * Test seam: place the current failure streak at `firstFailureAtMs`. A spec can
+ * then exercise the persistence fence without mocking the wall clock, which
+ * SQL due-times and retry backoffs also read.
+ */
+export function _setReadonlyFailureSinceForTesting(sessionId: string, firstFailureAtMs: number): void {
+  readonlyFailSince.set(sessionId, firstFailureAtMs);
+}
+
+/** [PATCH-myia #54] Attempt the replay. 'recovered' = a hot journal was rolled back, retry the pass. */
+function replayOrphanedJournalSafely(agentGroupId: string, sessionId: string): 'recovered' | 'clean' | 'failed' {
+  try {
+    const replay = replayOrphanedOutboundJournal(outboundDbPath(agentGroupId, sessionId));
+    if (replay.outcome === 'clean') return 'clean';
+    log.warn('Replayed orphaned outbound journal left by a dead container', {
+      agentGroupId,
+      sessionId,
+      journalBytes: replay.journalBytes,
+    });
+    return 'recovered';
+  } catch (err) {
+    // The read failure that led here is reported by the caller; the next sweep
+    // tick tries the replay again.
+    log.error('Orphaned outbound journal replay failed', { agentGroupId, sessionId, err });
+    return 'failed';
+  }
+}
+
 /** Reconcile one session against current state. Missing/closed sessions no-op. */
 export async function reconcileSession(sessionId: string): Promise<void> {
   const session = await getSession(sessionId);
   if (!session || session.status !== 'active') {
     // A gone session must not keep a probe streak alive.
     containerDownSince.delete(sessionId);
+    readonlyFailSince.delete(sessionId);
     return;
   }
   await reconcileActiveSession(session);
@@ -227,7 +367,7 @@ async function reconcileActiveSession(session: Session): Promise<void> {
   const agentGroup = await getAgentGroup(session.agent_group_id);
   if (!agentGroup) return;
 
-  try {
+  const runMailboxPass = async (): Promise<void> => {
     let dueCount = 0;
     let shouldWake = false;
     const exists = await withExistingMailboxSession(agentGroup.id, session.id, async (mailbox) => {
@@ -252,7 +392,75 @@ async function reconcileActiveSession(session: Session): Promise<void> {
     await withExistingMailboxSession(agentGroup.id, session.id, async (mailbox) => {
       await maintainSessionMailbox(mailbox, session, agentGroup.id);
     });
+  };
+
+  try {
+    await runMailboxPass();
+    // Any completed pass ends the failure streak (a live writer's transient
+    // race, PATCH #15, must not arm the orphaned-journal recovery later).
+    readonlyFailSince.delete(session.id);
   } catch (err) {
+    // [PATCH-myia #54] A container killed mid-transaction leaves a hot journal
+    // in outbound.db; the host's read-only reader cannot replay it, so every
+    // pass fails with SQLITE_READONLY* and the session is never woken again
+    // (measured 2026-12-07: one session wedged 5 h 41 on this failure). Once
+    // the writer is provably gone (decideJournalRecovery), the host replays
+    // the journal itself — what the container's next boot would do — and
+    // retries the pass. A registered/live writer is left strictly alone.
+    if (isTransientSqliteReadonlyError(err)) {
+      const now = Date.now();
+      const firstFailureAtMs = readonlyFailSince.get(session.id) ?? null;
+      if (firstFailureAtMs === null) readonlyFailSince.set(session.id, now);
+      const rawHeartbeatMs = heartbeatMtimeMs(agentGroup.id, session.id);
+      const heartbeatAgeMs = rawHeartbeatMs === 0 ? null : now - rawHeartbeatMs;
+      const decision = decideJournalRecovery({
+        now,
+        containerRunning: isContainerRunning(session.id) || hasUnadoptedRunningContainer(session.id),
+        heartbeatAgeMs,
+        firstFailureAtMs,
+      });
+      if (decision === 'defer-fresh-heartbeat') {
+        log.warn('Outbound DB readonly — container heartbeat still fresh, orphaned journal replay deferred', {
+          agentGroupId: agentGroup.id,
+          sessionId: session.id,
+          heartbeatAgeMs,
+        });
+        return;
+      }
+      if (decision === 'defer-container-running' || decision === 'defer-failure-not-persistent') {
+        // Existing transient posture (a live writer's commit is PATCH #15's
+        // skip-tick case): log at warn with the reason, never write.
+        log.warn('Session mailbox readonly — transient or recovery deferred', {
+          agentGroupId: agentGroup.id,
+          sessionId: session.id,
+          decision,
+          err,
+        });
+        return;
+      }
+      const replay = replayOrphanedJournalSafely(agentGroup.id, session.id);
+      if (replay === 'recovered') {
+        try {
+          await runMailboxPass();
+          readonlyFailSince.delete(session.id);
+          return;
+        } catch (retryErr) {
+          // Re-arm the streak from now: a still-failing pass needs a fresh
+          // persistence window before any further replay attempt.
+          readonlyFailSince.set(session.id, now);
+          log.error('Session mailbox sweep failed after orphaned journal replay', {
+            agentGroupId: agentGroup.id,
+            sessionId: session.id,
+            err: retryErr,
+          });
+          return;
+        }
+      }
+      // A failed replay has already logged its own cause. A clean one (no hot
+      // journal on disk, yet the read still fails) falls through to the original
+      // read error: replaying would not fix it, so it must not be masked.
+    }
+    readonlyFailSince.delete(session.id);
     log.error('Session mailbox sweep failed', {
       agentGroupId: agentGroup.id,
       sessionId: session.id,
