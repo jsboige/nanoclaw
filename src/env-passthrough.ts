@@ -70,6 +70,18 @@ export function passthroughEnv(): Record<string, string> {
     env.NANOCLAW_STALL_TIMEOUT_MS = process.env.NANOCLAW_STALL_TIMEOUT_MS;
   }
 
+  // [PATCH-myia #55] Same gap: the deterministic owner receipt / turn-progress
+  // knobs are read by the agent-runner from the container's env. Defaults are
+  // built in, but an operator override in .env must reach the container.
+  for (const key of [
+    'NANOCLAW_OWNER_RECEIPT',
+    'NANOCLAW_OWNER_RECEIPT_AFTER_MS',
+    'NANOCLAW_OWNER_LONG_TURN_MS',
+    'NANOCLAW_TURN_PROGRESS_MS',
+  ]) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+
   // [PATCH-myia #39] Exempt internal hosts from the OneCLI HTTPS proxy. The
   // gateway's contribution injects HTTP(S)_PROXY=…@host.docker.internal:10255
   // + NODE_USE_ENV_PROXY=1 so the agent's *external* API calls route through
