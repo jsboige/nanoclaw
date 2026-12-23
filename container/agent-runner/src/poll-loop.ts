@@ -1,5 +1,6 @@
 import { findByName, getAllDestinations, type DestinationEntry } from './destinations.js';
 import {
+  getMessageIn,
   getPendingMessages,
   markProcessing,
   markCompleted,
@@ -16,6 +17,21 @@ import { touchHeartbeat } from './heartbeat.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { recordTaskRun } from './db/task-run-logs.js'; // [PATCH-myia #9]
 import { getDeliveredTaskIds } from './db/task-delivery-ledger.js'; // [PATCH-myia #51]
+import {
+  buildLongTurnText,
+  buildReceiptText,
+  claimLongTurnNotice,
+  claimReceipt,
+  clearTurnProgress,
+  isReceiptWorthy,
+  publishTurnProgress,
+  RECEIPT_FIELD,
+  receiptRoute,
+  receiptsEnabled,
+  resolveLongTurnMs,
+  resolveProgressIntervalMs,
+  resolveReceiptAfterMs,
+} from './owner-receipt.js'; // [PATCH-myia #55]
 import {
   clearContinuation,
   migrateLegacyContinuation,
@@ -1315,6 +1331,121 @@ export async function processQuery(
   const queryStartedAt = Date.now();
 
   let mailboxFailureStreak = 0;
+  // [PATCH-myia #55] Owner-wait ledger: each human message this query owes an
+  // answer, with its own route and the time it was claimed. Entries are dropped
+  // on the first real chat content written to that route (fast turns therefore
+  // never emit a receipt) or when the message's result drains.
+  const ownerWaits = new Map<string, { routing: RoutingContext; since: number; receiptSent: boolean }>();
+  // Each human row gets ITS own route — a mixed batch (task + chat) must not
+  // stamp the chat receipt with the task's null route. A /clear command never
+  // gets a receipt (it has its own deterministic reply).
+  const noteOwnerWaits = (rows: MessageInRow[]): void => {
+    if (!receiptsEnabled()) return;
+    const nowMs = Date.now();
+    for (const m of rows) {
+      if (ownerWaits.has(m.id) || !isReceiptWorthy(m) || isClearCommand(m)) continue;
+      const route = extractRouting([m]);
+      if (!route.platformId || !route.channelType || route.failureNoticeWake) continue;
+      ownerWaits.set(m.id, { routing: { ...route }, since: nowMs, receiptSent: false });
+    }
+  };
+  // Leading batch: a human message starts its own wait clock as soon as the
+  // query begins. Rows are read back by id because the outer loop only hands
+  // us the ids (and processQuery owns the wait ledger).
+  if (initialBatchIds.length > 0) {
+    const leadingRows: MessageInRow[] = [];
+    for (const id of initialBatchIds) {
+      const row = getMessageIn(id);
+      if (row) leadingRows.push(row);
+    }
+    noteOwnerWaits(leadingRows);
+  }
+  const sendOwnerNotice = async (
+    inboundId: string,
+    wait: { routing: RoutingContext },
+    text: string,
+    label: string,
+  ): Promise<void> => {
+    try {
+      await writeMessageOut({
+        id: generateId(),
+        in_reply_to: inboundId,
+        kind: 'chat',
+        ...receiptRoute(wait.routing),
+        content: JSON.stringify({ text, [RECEIPT_FIELD]: true }),
+      });
+      log(`Owner ${label} sent for ${inboundId}`);
+    } catch (err) {
+      log(`Owner ${label} write failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  let activitySignals = 0;
+  let lastProgressAt = 0;
+  const progressIntervalMs = resolveProgressIntervalMs();
+  const receiptAfterMs = resolveReceiptAfterMs();
+  const longTurnMs = resolveLongTurnMs();
+  const answerSeqStart = maxOutboundSeq();
+  const tickOwnerWaits = async (): Promise<void> => {
+    if (done || ownerWaits.size === 0) return;
+    const nowMs = Date.now();
+    if (nowMs - lastProgressAt >= progressIntervalMs) {
+      lastProgressAt = nowMs;
+      publishTurnProgress({
+        pendingIds: [...ownerWaits.keys()],
+        activitySignals,
+        lastSdkEventAt,
+        phase: answering ? 'answering' : queuedTurns.length > 0 ? 'queued' : 'idle',
+      });
+    }
+    if (ownerWaits.size === 0) return;
+    // One read per tick, only while someone is waiting: anything real written
+    // to a message's own route since this query started counts as its answer.
+    let answeredRoutes: Array<{ platformId: string | null; channelType: string | null }> = [];
+    try {
+      answeredRoutes = replyRowsInWindow(answerSeqStart).map((row) => ({
+        platformId: row.platform_id,
+        channelType: row.channel_type,
+      }));
+    } catch {
+      return; // no DB read, no receipt — the next tick retries
+    }
+    for (const [id, wait] of ownerWaits) {
+      if (answeredRoutes.some((r) => r.platformId === wait.routing.platformId && r.channelType === wait.routing.channelType)) {
+        ownerWaits.delete(id);
+        continue;
+      }
+      const waitedMs = nowMs - wait.since;
+      const dueLongTurn = longTurnMs > 0 && waitedMs >= longTurnMs;
+      // One line per crossing, never two at once: a message already older than
+      // the long-turn budget when it is first noticed gets the richer status
+      // line only, and its receipt is marked as sent.
+      if (!wait.receiptSent && dueLongTurn && claimLongTurnNotice(id)) {
+        claimReceipt(id);
+        wait.receiptSent = true;
+        await sendOwnerNotice(id, wait, buildLongTurnText(Math.max(1, Math.round(waitedMs / 60_000)), activitySignals), 'long-turn notice');
+        continue;
+      }
+      if (!wait.receiptSent && receiptAfterMs > 0 && waitedMs >= receiptAfterMs && claimReceipt(id)) {
+        wait.receiptSent = true;
+        await sendOwnerNotice(id, wait, buildReceiptText(Math.max(1, Math.round(waitedMs / 60_000))), 'receipt');
+      }
+      // The receipt does NOT answer the message: keep tracking it so the one
+      // long-turn status line still fires. (First draft deleted the entry here
+      // and the status line could never fire — caught by the follow-up test.)
+      if (wait.receiptSent && dueLongTurn && claimLongTurnNotice(id)) {
+        await sendOwnerNotice(id, wait, buildLongTurnText(Math.max(1, Math.round(waitedMs / 60_000)), activitySignals), 'long-turn notice');
+      }
+    }
+  };
+  const receiptHandle = setInterval(() => {
+    void tickOwnerWaits();
+  }, 5_000);
+  tickOwnerWaitsForTest = tickOwnerWaits;
+  backdateOwnerWaitForTest = (id, sinceMs) => {
+    const wait = ownerWaits.get(id);
+    if (wait) wait.since = sinceMs;
+  };
+
   const pollHandle = setInterval(() => {
     if (done || pollInFlight || endedForCommand) return;
     pollInFlight = true;
@@ -1425,6 +1556,11 @@ export async function processQuery(
           unwrappedNudged: false,
           taskBlockNudged: false,
         };
+        // [PATCH-myia #55] A human follow-up landing inside a long task turn
+        // joins the wait ledger with ITS OWN route — a task route would never
+        // be acknowledged, and a route shared with another turn would be
+        // cleared by that turn's answer.
+        noteOwnerWaits(keep);
         if (answering) queuedTurns.push(next);
         else adoptTurn(next);
         // [PATCH-myia #18] Defer markCompleted until a `result` event arrives.
@@ -1669,6 +1805,10 @@ export async function processQuery(
       handleEvent(event, routing);
       touchHeartbeat();
       lastSdkEventAt = Date.now(); // [PATCH-myia #26]
+      // [PATCH-myia #55] Activity-signal counter (throttled 'activity' ticks +
+      // 'progress' notices — NOT a literal tool-call count; the provider does
+      // not expose one), surfaced in the progress stamp and long-turn line.
+      if (event.type === 'progress' || event.type === 'activity') activitySignals++;
 
       if (event.type === 'init') {
         queryContinuation = event.continuation;
@@ -1721,6 +1861,11 @@ export async function processQuery(
         // (send_message) mid-turn, or the message may not need a response
         // at all — either way the turn is finished.
         markCompleted(initialBatchIds);
+        // [PATCH-myia #55] This result drains every turn pushed since the last
+        // one (#18's own model): their wait clocks stop here, answered or not —
+        // an unanswered turn is the wrap-nudge's business, not a reason to send
+        // a late "received" after the fact.
+        ownerWaits.clear();
         // [PATCH-myia #18] Drain deferred follow-up acks. Any follow-up
         // pushed since the last result is considered acknowledged by THIS
         // result event. With PATCH #25 push serialization, a result now
@@ -1790,7 +1935,7 @@ export async function processQuery(
             unwrappedNudged = true;
             // Everything that went out this turn: tool sends, door sends and
             // reactions alike, so a reaction-only turn can also answer done.
-            const sentThisTurn = chatRowsInWindow(turnStartSeq);
+            const sentThisTurn = replyRowsInWindow(turnStartSeq);
             const destinations = getAllDestinations();
             const names = destinations.map((d) => d.name).join(', ');
             // A tool send can't be told apart from an "on it" ack, so after
@@ -1915,6 +2060,11 @@ export async function processQuery(
     clearInterval(heartbeatHandle); // [PATCH-myia #24]
     clearInterval(idleHandle); // [PATCH-myia #27]
     clearInterval(toolStuckHandle); // [PATCH-myia #28]
+    clearInterval(receiptHandle); // [PATCH-myia #55]
+    tickOwnerWaitsForTest = undefined;
+    backdateOwnerWaitForTest = undefined;
+    ownerWaits.clear();
+    clearTurnProgress();
     // [PATCH-myia #18] If the stream ended (cleanly or via abort) while we
     // still had follow-up acks pending, the watchdog already reset them; but
     // if the stream ended for some OTHER reason (e.g. SDK internal error,
@@ -2203,6 +2353,41 @@ export async function deliverMidTurnBlocks(
 function answersBatch(dest: DestinationEntry, routing: RoutingContext): boolean {
   if (dest.type !== 'agent') return true;
   return routing.channelType === 'agent' && routing.platformId === dest.agentGroupId;
+}
+
+/** [PATCH-myia #55] Test-only seams: a receipt test must not sleep two minutes
+ * to cross a threshold, nor wait for the 5s tick. No production caller. */
+let tickOwnerWaitsForTest: (() => Promise<void>) | undefined;
+let backdateOwnerWaitForTest: ((id: string, sinceMs: number) => void) | undefined;
+export function __ownerReceiptTestHooks(): {
+  tick: () => Promise<void>;
+  backdate: (id: string, sinceMs: number) => void;
+} {
+  return {
+    tick: async () => {
+      await tickOwnerWaitsForTest?.();
+    },
+    backdate: (id, sinceMs) => backdateOwnerWaitForTest?.(id, sinceMs),
+  };
+}
+
+/**
+ * [PATCH-myia #55] A runner-written receipt is not the answer to the turn. The
+ * reply counters and the wrap-nudge must ignore it: a turn that delivered only
+ * "⏳ Reçu…" would otherwise count as answered and the model would never be
+ * asked to wrap its real answer.
+ */
+export function isSystemReceiptRow(row: MessageOutRow): boolean {
+  try {
+    return (JSON.parse(row.content) as Record<string, unknown>)[RECEIPT_FIELD] === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Chat rows in the window that are real channel content, not receipts. */
+function replyRowsInWindow(afterSeq: number, uptoSeq = Infinity): MessageOutRow[] {
+  return chatRowsInWindow(afterSeq, uptoSeq).filter((message) => !isSystemReceiptRow(message));
 }
 
 const OPEN_INTERNAL_RE = /<internal\b/i;
