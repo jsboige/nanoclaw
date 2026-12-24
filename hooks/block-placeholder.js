@@ -11,7 +11,10 @@ process.stdin.on("end", () => {
   try {
     const t = String((JSON.parse(d).tool_input || {}).text || "");
     const s = t.trim();
-    const wordless = !/\w/.test(s) && s.length < 8;
+    // Avis Hermes 6488436496 (P3-1) : \w sans flag u est ASCII et classait
+    // « sans mot » les écritures non latines (idéogrammes, kana, cyrillique,
+    // lettres accentuées). \p{L} (ou \p{N}) avec flag u reconnaît toute lettre.
+    const wordless = !/[\p{L}\p{N}]/u.test(s) && s.length < 8;
     if (/^(placeholder|test|ping)\.?$/i.test(s) || wordless) {
       console.error(
         "BLOCAGE (hook block-placeholder) : un tour cron commence par la LECTURE dashboard, jamais par un envoi Telegram (règle Tier 1). Reprends par roosync_dashboard(read, workspace=cluster-coordination)."
