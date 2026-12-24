@@ -17,18 +17,42 @@ const DASH_READ_ACTIONS = new Set([
   "census",
   "user_questions",
 ]);
+// Avis Hermes 6488436496 (P2) : le matcher câblé couvre tout
+// mcp__roo-state-manager__*, donc un outil d'ÉCRITURE inter-agents
+// (roosync_messages send, roosync_baseline update, roosync_config publish,
+// roosync_harmonization, roosync_mcp_management…) armait le marqueur et
+// laissait passer un envoi en premier geste. On n'arme que pour des outils
+// nommément de lecture (et, pour dashboard/search, des actions de lecture).
+const READ_TOOLS = new Set([
+  "Read",
+  "Glob",
+  "Grep",
+  "Bash",
+  "WebFetch",
+  "WebSearch",
+  "mcp__roo-state-manager__codebase_search",
+  "mcp__roo-state-manager__conversation_browser",
+  "mcp__roo-state-manager__roosync_diagnose",
+  "mcp__roo-state-manager__roosync_inventory",
+  "mcp__roo-state-manager__read_resource",
+  "mcp__roo-state-manager__read_vscode_logs",
+]);
+const ACTION_READ_TOOLS = {
+  "mcp__roo-state-manager__roosync_dashboard": DASH_READ_ACTIONS,
+  "mcp__roo-state-manager__roosync_messages": new Set(["inbox", "message"]),
+  "mcp__roo-state-manager__roosync_search": new Set(["semantic", "text", "diagnose"]),
+};
 let d = "";
 process.stdin.on("data", (c) => (d += c));
 process.stdin.on("end", () => {
   try {
     const { session_id, tool_name, tool_input } = JSON.parse(d);
     if (!session_id) process.exit(0);
-    if (
-      tool_name === "mcp__roo-state-manager__roosync_dashboard" &&
-      !DASH_READ_ACTIONS.has((tool_input && tool_input.action) || "")
-    ) {
-      process.exit(0);
-    }
+    const action = (tool_input && tool_input.action) || "";
+    const allowed =
+      READ_TOOLS.has(tool_name) ||
+      (ACTION_READ_TOOLS[tool_name] && ACTION_READ_TOOLS[tool_name].has(action));
+    if (!allowed) process.exit(0);
     const fs = require("fs");
     const path = require("path");
     const dir = "/tmp/ncl-tier1";
