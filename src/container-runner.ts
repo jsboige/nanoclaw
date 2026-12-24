@@ -227,6 +227,23 @@ export function getContainerStartedAtMs(sessionId: string): number | undefined {
   return activeContainers.get(sessionId)?.startedAtMs;
 }
 
+/**
+ * [PATCH-myia #54] A running session container this host is NOT supervising:
+ * adoption is waiting for a retry (or an in-flight retry holds its intent).
+ * These containers are deliberately absent from `activeContainers`, so
+ * `isContainerRunning` alone must never license a write into their outbound
+ * mailbox. The sweep's orphaned-journal replay consults this fence.
+ */
+export function hasUnadoptedRunningContainer(sessionId: string): boolean {
+  return pendingAdoptions.has(sessionId) || adoptionRetries.has(sessionId);
+}
+
+/** Test seam: the outbound-writer fence is exercised with a surviving container. */
+export function _setUnadoptedRunningContainerForTesting(sessionId: string, present: boolean): void {
+  if (present) pendingAdoptions.add(sessionId);
+  else pendingAdoptions.delete(sessionId);
+}
+
 /** Stop host-local observation without revoking resources that may survive restart. */
 export async function abortGatewaySessionObservers(reason = 'host-shutdown'): Promise<void> {
   await Promise.all(

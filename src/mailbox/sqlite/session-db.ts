@@ -5,6 +5,7 @@
  * shared between host and container. Callers own the connection lifecycle
  * (open-write-close per op). See session-manager.ts header for invariants.
  */
+import fs from 'fs';
 import Database from 'better-sqlite3';
 
 import { createInboundRecord } from '../model.js';
@@ -61,6 +62,47 @@ export function openOutboundDbRw(dbPath: string): Database.Database {
   db.pragma('journal_mode = DELETE');
   db.pragma('busy_timeout = 5000');
   return db;
+}
+
+/**
+ * [PATCH-myia #54] Replay (roll back) an orphaned hot rollback journal left in
+ * outbound.db by a session container that died mid-transaction (SIGKILL,
+ * absolute-ceiling kill). With journal_mode=DELETE a `-journal` file left on
+ * disk is a HOT journal: every read then needs write access to roll it back,
+ * so the host's read-only `openOutboundDb` throws SQLITE_READONLY* for as long
+ * as no container comes back to replay it (measured 2026-12-07: one session
+ * wedged 5 h 41, the sweep failing every minute). Opening read-write ONCE lets
+ * SQLite roll the journal back itself — exactly what the container's next boot
+ * does with the same files.
+ *
+ * Call only while NO container is running for the session: the host may take
+ * the outbound writer role only when the real writer is gone (same contract as
+ * openOutboundDbRw). Returns 'clean' when nothing was replayed (no journal
+ * file, or one that was not hot) and 'recovered' when a hot journal was rolled
+ * back — the caller should then retry its read. Throws when the replay itself
+ * fails.
+ */
+export function replayOrphanedOutboundJournal(
+  dbPath: string,
+): { outcome: 'clean' } | { outcome: 'recovered'; journalBytes: number } {
+  const journalPath = `${dbPath}-journal`;
+  if (!fs.existsSync(journalPath)) return { outcome: 'clean' };
+  const journalBytes = fs.statSync(journalPath).size;
+  // Same open shape as the vetted manual repair: the busy timeout is armed at
+  // open, before any statement, and the first read of the database header
+  // makes SQLite detect the hot journal and roll it back before answering.
+  const db = new Database(dbPath, { fileMustExist: true, timeout: 5000 });
+  try {
+    db.pragma('journal_mode = DELETE');
+    db.prepare('SELECT count(*) AS objects FROM sqlite_master').get();
+  } finally {
+    db.close();
+  }
+  // In journal_mode=DELETE a rollback always deletes the journal. One that is
+  // still there was not hot (a zeroed header: the database file was never
+  // modified) — nothing was replayed, do not report a recovery.
+  if (fs.existsSync(journalPath)) return { outcome: 'clean' };
+  return { outcome: 'recovered', journalBytes };
 }
 
 export function upsertSessionRouting(
