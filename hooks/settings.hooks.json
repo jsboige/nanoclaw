@@ -1,0 +1,94 @@
+{
+  "hooks": {
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun /app/src/compact-instructions.ts"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact|clear|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /workspace/agent/hooks/rearm-per-turn.js",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun /app/src/memory/hook.ts",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "mcp__nanoclaw__send_message",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /workspace/agent/hooks/block-placeholder.js",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "node /workspace/agent/hooks/require-read-before-send.js",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__nanoclaw__(send_card|send_file)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /workspace/agent/hooks/require-read-before-send.js",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__roo-state-manager__roosync_dashboard",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /workspace/agent/hooks/require-read-before-send.js",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Glob|Grep|Bash|WebFetch|WebSearch|mcp__roo-state-manager__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /workspace/agent/hooks/mark-read.js",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /workspace/agent/hooks/rearm-per-turn.js",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
