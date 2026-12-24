@@ -19,6 +19,10 @@ const DASH_WRITE_ACTIONS = new Set([
   "delete",
   "merge",
   "scrub",
+  // Avis Hermes 6488436496 (P3-2) : refresh écrit sous outputs/ (git-ignoré),
+  // pas dans le store ; on le garde tout de même derrière la lecture pour
+  // rester cohérent avec « aucune écriture en premier geste ».
+  "refresh",
 ]);
 let d = "";
 process.stdin.on("data", (c) => (d += c));
