@@ -28,24 +28,51 @@ const DEFAULT_MAX_MESSAGES = 10;
 let _config: RunnerConfig | null = null;
 
 /**
- * jsboige/nanoclaw fork patch — expand `${VAR}` references against process.env
- * before handing the config to the SDK. Lets container.json reference secrets
- * that arrive via `docker -e` rather than being baked into a committed file.
- * PATCHES.md#6. Exit condition: upstream grows native env-substitution.
+ * [PATCH-myia #2 — revised 2026-12-26] `${VAR}` references in container.json.
+ *
+ * container.json names a secret's variable (`"Authorization:Bearer ${MCP_PROXY_BEARER}"`)
+ * so the per-group file the host writes never holds a value. The reference is
+ * handed to the agent runtime AS WRITTEN: the Claude Code CLI expands `${VAR}`
+ * itself (args, env values, HTTP headers — inline or file `--mcp-config`) from
+ * the environment of the process it runs in.
+ *
+ * The runner used to expand first. The expanded values were then serialised
+ * into the `--mcp-config` argument of the agent process, readable by any `ps`
+ * in the container — the channel of the 2026-12-25 exposure incident (11 live
+ * tokens in 21 session transcripts).
+ *
+ * `expandEnvRefs` is what remains, for readers that authenticate their own
+ * request: the MCP health probe (mcp-transport.ts / mcp-health.ts). That copy
+ * stays in this process. Exit condition: upstream grows native substitution
+ * the runtime does not already provide.
  */
-function expandEnv<T>(value: T): T {
+export function expandEnvRefs<T>(value: T, env: NodeJS.ProcessEnv = process.env): T {
   if (typeof value === 'string') {
-    return value.replace(/\$\{([A-Z0-9_]+)\}/gi, (_m, name) => process.env[name] ?? '') as unknown as T;
+    return value.replace(/\$\{([A-Z0-9_]+)\}/gi, (_m, name) => env[name] ?? '') as unknown as T;
   }
   if (Array.isArray(value)) {
-    return value.map((v) => expandEnv(v)) as unknown as T;
+    return value.map((v) => expandEnvRefs(v, env)) as unknown as T;
   }
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = expandEnv(v);
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = expandEnvRefs(v, env);
     return out as unknown as T;
   }
   return value;
+}
+
+/** `${VAR}` names a config value references, in order of first appearance. */
+export function collectEnvRefs(value: unknown, out: string[] = []): string[] {
+  if (typeof value === 'string') {
+    for (const m of value.matchAll(/\$\{([A-Z0-9_]+)\}/gi)) {
+      if (!out.includes(m[1])) out.push(m[1]);
+    }
+  } else if (Array.isArray(value)) {
+    for (const v of value) collectEnvRefs(v, out);
+  } else if (value && typeof value === 'object') {
+    for (const v of Object.values(value as Record<string, unknown>)) collectEnvRefs(v, out);
+  }
+  return out;
 }
 
 /**
@@ -69,12 +96,9 @@ export function loadConfig(): RunnerConfig {
 
 /** Build the runner config from a parsed container.json; missing fields take their defaults. */
 export function runnerConfigFromRaw(raw: Record<string, unknown>): RunnerConfig {
-  // [PATCH-myia #2] Expand ${VAR} references against the container's env so
-  // MCP server configs can reference injected secrets (MCP_PROXY_BEARER etc.)
-  // without hard-coding them into container.json.
-  const mcpServers = expandEnv(
-    (raw.mcpServers as RunnerConfig['mcpServers']) || {},
-  );
+  // [PATCH-myia #2] `${VAR}` references stay as written — the agent runtime
+  // expands them from its own environment (see expandEnvRefs above).
+  const mcpServers = (raw.mcpServers as RunnerConfig['mcpServers']) || {};
 
   return {
     provider: (raw.provider as string) || 'claude',
@@ -82,7 +106,7 @@ export function runnerConfigFromRaw(raw: Record<string, unknown>): RunnerConfig 
     groupName: (raw.groupName as string) || '',
     agentGroupId: (raw.agentGroupId as string) || '',
     maxMessagesPerPrompt: (raw.maxMessagesPerPrompt as number) || DEFAULT_MAX_MESSAGES,
-    mcpServers, // [PATCH-myia #2] use ${VAR}-expanded copy, not raw
+    mcpServers, // [PATCH-myia #2] references as written, never pre-expanded
     model: (raw.model as string) || undefined,
     effort: (raw.effort as string) || undefined,
     speed: readSpeed(raw),

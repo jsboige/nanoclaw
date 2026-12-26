@@ -66,6 +66,39 @@ describe('parseMcpRemote', () => {
     });
     expect(result).toEqual({ url: 'https://anonymous.test/mcp', bearer: null });
   });
+
+  // [PATCH-myia #57] Native `type: 'http'` servers (declared, or rewritten from a
+  // canonical mcp-remote bridge) are probed like bridges: URL + every header.
+  test('native http server: url, bearer from Authorization, all headers kept for the probe', () => {
+    const result = parseMcpRemote({
+      type: 'http',
+      url: 'http://host.docker.internal:9090/roo-state-manager/mcp',
+      headers: { Authorization: 'Bearer ${MCP_PROXY_BEARER}', 'X-Trace': 'on' },
+    });
+    expect(result).toEqual({
+      url: 'http://host.docker.internal:9090/roo-state-manager/mcp',
+      bearer: '${MCP_PROXY_BEARER}',
+      headers: { Authorization: 'Bearer ${MCP_PROXY_BEARER}', 'X-Trace': 'on' },
+    });
+  });
+
+  test('native http server: case-insensitive Authorization, non-Bearer scheme → null bearer', () => {
+    expect(
+      parseMcpRemote({ type: 'http', url: 'https://h.test/mcp', headers: { authorization: 'bearer xyz' } })?.bearer,
+    ).toBe('xyz');
+    const basic = parseMcpRemote({ type: 'http', url: 'https://h.test/mcp', headers: { Authorization: 'Basic abc' } });
+    expect(basic?.bearer).toBeNull();
+    expect(basic?.headers).toEqual({ Authorization: 'Basic abc' });
+  });
+
+  test('native http server without headers, or with a non-http url → null', () => {
+    expect(parseMcpRemote({ type: 'http', url: 'https://h.test/mcp' })).toEqual({
+      url: 'https://h.test/mcp',
+      bearer: null,
+      headers: {},
+    });
+    expect(parseMcpRemote({ type: 'http', url: 'file:///x' })).toBeNull();
+  });
 });
 
 describe('selectRequiredRemotes', () => {
@@ -108,6 +141,52 @@ describe('selectRequiredRemotes', () => {
     });
     expect(result).toHaveLength(1);
     expect(result[0].name).toBe('roo-state-manager');
+  });
+
+  test('native http servers are required by default and opt out with required:false', () => {
+    const httpA = {
+      type: 'http' as const,
+      url: 'http://host.docker.internal:9090/roo-state-manager/mcp',
+      headers: { Authorization: 'Bearer t1' },
+    };
+    const result = selectRequiredRemotes({
+      a: httpA,
+      b: { ...httpA, required: false },
+      c: { ...httpA, url: 'http://host.docker.internal:9090/sk-agent/mcp' },
+    });
+    expect(result.map((r) => r.name)).toEqual(['a', 'c']);
+  });
+});
+
+// [PATCH-myia #57] The probe must authenticate with whatever the server declares —
+// a native http server's headers, not just a bearer pulled out of one string.
+describe('probeMcpRemote sends declared headers', () => {
+  let originalFetch: typeof globalThis.fetch;
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+  });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test('all declared headers reach the probe request, Authorization included', async () => {
+    let sent: Record<string, string> = {};
+    globalThis.fetch = (async (_url: unknown, init?: { headers?: Record<string, string> }) => {
+      sent = init?.headers ?? {};
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2024-11-05' } }), {
+        status: 200,
+      });
+    }) as unknown as typeof globalThis.fetch;
+    const parsed = parseMcpRemote({
+      type: 'http',
+      url: 'https://h.test/mcp',
+      headers: { Authorization: 'Bearer t1', 'X-Trace': 'on' },
+    })!;
+    const res = await probeMcpRemoteWithRetry(parsed);
+    expect(res.ok).toBe(true);
+    expect(sent['X-Trace']).toBe('on');
+    expect(sent.Authorization).toBe('Bearer t1');
+    expect(sent.Accept).toContain('text/event-stream');
   });
 });
 
