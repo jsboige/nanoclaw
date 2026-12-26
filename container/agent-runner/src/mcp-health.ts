@@ -9,34 +9,58 @@
  * this code: a 404 on roo-state-manager was masked by sk-agent still working,
  * and the agent kept replying as if everything was fine.
  *
- * Only `mcp-remote` servers (HTTP-backed) are health-checked. Local stdio
- * MCPs (`bun run`, `npx <local-pkg>`) are assumed up because they crash at
- * spawn rather than misbehave. A server can opt out with `required: false`
- * in container.json; conversely a non-mcp-remote can opt in with
- * `required: true` (currently noop — we don't have a probe for stdio).
+ * Only remote HTTP-backed servers are health-checked: `mcp-remote` stdio
+ * bridges, and native `type: 'http'` servers (which is what a canonical bridge
+ * becomes once probed — see mcp-transport.ts). Local stdio MCPs (`bun run`,
+ * `npx <local-pkg>`) are assumed up because they crash at spawn rather than
+ * misbehave. A server can opt out with `required: false` in container.json;
+ * conversely a non-remote can opt in with `required: true` (currently noop —
+ * we don't have a probe for stdio).
  */
 
-interface McpServerConfig {
-  command: string;
-  args: string[];
-  env?: Record<string, string>;
-}
+export type ProbeableMcpServer =
+  | { type?: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
+  | { type: 'http'; url: string; headers?: Record<string, string> };
 
 export interface ParsedMcpRemote {
   url: string;
   bearer: string | null;
+  /**
+   * Every header a native `type: 'http'` server declares (the probe sends them
+   * all). Absent for `mcp-remote` bridges, whose probe sends the bearer only.
+   */
+  headers?: Record<string, string>;
+}
+
+function bearerOf(headers: Record<string, string>): string | null {
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() !== 'authorization') continue;
+    const m = /^\s*Bearer\s+(.+)$/i.exec(v);
+    if (m) return m[1].trim();
+  }
+  return null;
 }
 
 /**
- * Detect mcp-remote servers and extract their URL + bearer token. Returns
- * null for non-mcp-remote configs.
+ * Detect remote servers and extract their URL + bearer token. Returns null
+ * for anything a POST `initialize` probe cannot reach.
  *
- * Accepts both `npx -y mcp-remote <url> ...` and `npx mcp-remote <url> ...`.
- * Bearer is read from `--header Authorization:Bearer <token>` (the canonical
- * form used in container.json — single arg with colon, no space). Also
- * tolerates a space after `Authorization:` for hand-written variants.
+ * Native form: `{ type: 'http', url, headers }` — the URL as declared, every
+ * header kept for the probe, bearer read from `Authorization: Bearer …`.
+ *
+ * Bridge form: accepts both `npx -y mcp-remote <url> ...` and
+ * `npx mcp-remote <url> ...`. Bearer is read from `--header
+ * Authorization:Bearer <token>` (the canonical form used in container.json —
+ * single arg with colon, no space). Also tolerates a space after
+ * `Authorization:` for hand-written variants.
  */
-export function parseMcpRemote(cfg: McpServerConfig): ParsedMcpRemote | null {
+export function parseMcpRemote(cfg: ProbeableMcpServer): ParsedMcpRemote | null {
+  if (cfg.type === 'http') {
+    if (typeof cfg.url !== 'string' || !/^https?:\/\//.test(cfg.url)) return null;
+    const headers = { ...(cfg.headers ?? {}) };
+    return { url: cfg.url, bearer: bearerOf(headers), headers };
+  }
+
   const args = cfg.args ?? [];
   const mcpRemoteIdx = args.findIndex((a) => a === 'mcp-remote' || a.endsWith('/mcp-remote'));
   if (mcpRemoteIdx < 0) return null;
@@ -85,6 +109,7 @@ export async function probeMcpRemote(parsed: ParsedMcpRemote, timeoutMs = 8000):
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
+    ...(parsed.headers ?? {}),
   };
   if (parsed.bearer) headers.Authorization = `Bearer ${parsed.bearer}`;
 
@@ -121,14 +146,15 @@ export interface RequiredRemote {
 }
 
 /**
- * Resolve which servers are required AND are mcp-remote (probeable).
+ * Resolve which servers are required AND probeable (mcp-remote bridge or
+ * native `type: 'http'`).
  * - `required: false` → skipped explicitly.
- * - mcp-remote with no `required` field → required by default. The remote
+ * - a remote with no `required` field → required by default. The remote
  *   chain is the common failure mode; fail fast unless opted out.
- * - non-mcp-remote → never returned (no probe available).
+ * - non-remote → never returned (no probe available).
  */
 export function selectRequiredRemotes(
-  mcpServers: Record<string, McpServerConfig & { required?: boolean }>,
+  mcpServers: Record<string, ProbeableMcpServer & { required?: boolean }>,
 ): RequiredRemote[] {
   const out: RequiredRemote[] = [];
   for (const [name, cfg] of Object.entries(mcpServers)) {

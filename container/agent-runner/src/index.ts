@@ -30,7 +30,8 @@ import { touchHeartbeat } from './heartbeat.js';
 import { writeMessageOut } from './db/messages-out.js';
 import { getTaskSeriesId } from './db/session-routing.js';
 import { buildSystemPromptAddendum, getAllDestinations } from './destinations.js';
-import { formatFailures, probeMcpRemoteWithRetry, selectRequiredRemotes, type RequiredRemote } from './mcp-health.js';
+import { formatFailures } from './mcp-health.js';
+import { missingEnvRefs, resolveRuntimeMcpServers } from './mcp-transport.js';
 import { ensureMemoryScaffold } from './memory/scaffold.js';
 import { MEMORY_SESSION_HOOK } from './memory/session-hook.js';
 // Module barrel — loads registration modules, including the singular mailbox slot.
@@ -116,7 +117,13 @@ async function main(): Promise<void> {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const mcpServerPath = path.join(__dirname, 'mcp-tools', 'index.ts');
 
-  // Build MCP servers config: nanoclaw built-in + any from container.json
+  // Build MCP servers config: nanoclaw built-in + any from container.json.
+  // [PATCH-myia #57] Server definitions reach the runtime with their `${VAR}`
+  // references as written — the runtime expands them from its own environment,
+  // so no credential is serialised into a process argument. A canonical
+  // `mcp-remote` bridge whose endpoint answers the Streamable-HTTP probe is
+  // handed over as a native HTTP server (no bridge process, no header on any
+  // command line). See mcp-transport.ts.
   const mcpServers: Record<string, McpServerConfig> = {
     nanoclaw: {
       command: 'bun',
@@ -125,32 +132,35 @@ async function main(): Promise<void> {
     },
   };
 
+  const declaredServers: Record<string, McpServerConfig> = {};
   for (const [name, serverConfig] of Object.entries(config.mcpServers)) {
     // Plugin-shipped servers get ${PLUGIN_ROOT}/${PLUGIN_DATA} expansion and
     // the two injected env vars; everything else passes through untouched.
-    mcpServers[name] = resolvePluginServer(serverConfig);
+    declaredServers[name] = resolvePluginServer(serverConfig);
     log(
       serverConfig.type === 'http'
         ? `Additional MCP server: ${name} (HTTP)`
         : `Additional MCP server: ${name} (${serverConfig.command})`,
     );
   }
+  for (const w of missingEnvRefs(declaredServers)) {
+    log(`WARN: MCP server "${w.name}" references ${w.refs.map((r) => '${' + r + '}').join(', ')} — unset or empty in the container environment`);
+  }
 
-  // Boot-time fail-fast: probe each required mcp-remote. If anything required
-  // is unreachable, exit 1 — the host will spawn a fresh container, which
+  // Boot-time fail-fast: probe each required MCP remote (and each canonical
+  // bridge, whose transport depends on the answer). If anything required is
+  // unreachable, exit 1 — the host will spawn a fresh container, which
   // re-checks. Once the chain recovers (the watchdog auto-repairs at
   // D:\roo-extensions\scripts\mcp-watchdog\) the next boot succeeds. Surface
   // an explicit message to the first configured destination so a human sees
   // the halt instead of a silent loop.
-  const requiredRemotes = selectRequiredRemotes(
-    config.mcpServers as Record<string, { command: string; args: string[]; env?: Record<string, string>; required?: boolean }>,
-  );
+  const resolvedMcp = await resolveRuntimeMcpServers(declaredServers);
+  for (const note of resolvedMcp.notes) log(note);
+  Object.assign(mcpServers, resolvedMcp.servers);
+  const requiredRemotes = resolvedMcp.requiredRemotes;
   if (requiredRemotes.length > 0) {
     log(`Health-checking ${requiredRemotes.length} required MCP remote(s): ${requiredRemotes.map((r) => r.name).join(', ')}`);
-    const results = await Promise.all(
-      requiredRemotes.map(async (r) => ({ name: r.name, result: await probeMcpRemoteWithRetry(r.parsed) })),
-    );
-    const failed = results.filter((r) => !r.result.ok);
+    const failed = resolvedMcp.failures;
     if (failed.length > 0) {
       const failList = formatFailures(failed);
       log(`FATAL: required MCP server(s) unreachable: ${failList}`);

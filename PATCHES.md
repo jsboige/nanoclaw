@@ -199,14 +199,14 @@ If none works, document the patch here with justification.
 - **Exit condition:** Upstream adds a `container.json:env` field (per-group env passthrough) or a `src/container-runner.ts` hook for supplementary env.
 - **Lines:** ~14
 
-### 2. `${VAR}` expansion in container.json mcpServers
+### 2. `${VAR}` references in container.json mcpServers — expanded by the runtime, not the runner
 
-- **Commit:** `bb244ac`
-- **File:** `container/agent-runner/src/config.ts` (new `expandEnv()` helper + call in `loadConfig()`)
-- **Summary:** Recursive `${VAR}` string substitution on `raw.mcpServers` when loading container config. Reads `process.env[VAR]` at runtime.
-- **Why:** `groups/main/container.json` declares the roo-state-manager MCP with a bearer token. Keeping `MCP_PROXY_BEARER=<secret>` in `.env` (host, gitignored) and referencing it as `${MCP_PROXY_BEARER}` in the committed container.json is the only way to keep the config in git without leaking credentials.
-- **Exit condition:** Upstream accepts PR adding env expansion natively to container config loading, or switches mcpServers credential handling to a vault-based flow.
-- **Lines:** ~15
+- **Commit:** `bb244ac`; revised 2026-12-26 (`fix/mcp-secret-argv`, PATCH #57).
+- **File:** `container/agent-runner/src/config.ts` (`expandEnvRefs()` + `collectEnvRefs()`, no expansion in `runnerConfigFromRaw()`)
+- **Summary:** container.json names a secret's variable (`"Authorization:Bearer ${MCP_PROXY_BEARER}"`) and the reference is handed to the agent runtime **as written** — the Claude Code CLI expands `${VAR}` itself (args, env values, HTTP headers; inline or file `--mcp-config`, measured on 2.1.321 in the agent image). `expandEnvRefs` now serves in-process readers only (the MCP health probe, `mcp-transport.ts`), and `collectEnvRefs` feeds one boot WARN line for unset references (names only).
+- **Why:** the secret stays in `.env` (host, gitignored) and the per-group container.json keeps only the name. **Revision 2026-12-26:** the runner used to expand first, which serialised every referenced credential into the `--mcp-config` argument of the agent process (`ps aux` output, `/proc/<pid>/cmdline`, 21 session transcripts, incident 2026-12-25 — 11 live tokens exposed since June). Expansion now happens only where a value is needed in memory: the probe's HTTP request.
+- **Exit condition:** Upstream grows a container.json credential mechanism (env substitution the runtime does not already provide, or a vault-based flow).
+- **Lines:** ~35
 
 ### 3. Non-negotiable rules in container/CLAUDE.md
 
@@ -533,6 +533,17 @@ If none works, document the patch here with justification.
 - **Exit condition:** Upstream provides host-side recovery of an orphaned `outbound.db` journal with equivalent writer-liveness fences (registry + heartbeat + persistence + unadopted survivors), or changes the session DB's journal mode/ownership so a dead writer cannot leave an unreadable mailbox.
 - **Validation:** host `tsc --noEmit` green; new file **19/19** (pure decision boundary-exact on all four outcomes; killed-writer reproduction preserving committed rows and discarding uncommitted ones; sweep integration — persisted failure replayed then due message woken, fresh heartbeat deferred, live registry untouched, unadopted survivor untouched, streak forgotten after a successful pass). Local Windows vitest remains red by construction on unrelated POSIX specs — ubuntu CI is the referee. Grouped-run A/B note: `host-sweep.queue.test.ts` logs `No "…" export is defined on the "./container-runner.js" mock` errors when run alongside other files (18+18 lines) and none in isolation; untouched `main` shows the same 18+18 in the same grouping (3 files / 22 tests green both sides). Cause not investigated — it predates this patch.
 - **Lines:** +269 source across 3 files (incl. doc comments; `reconcile-session.ts` +210/−2) + 590 test.
+
+---
+
+### 57. MCP credentials never in a process argument: `${VAR}` passthrough + native HTTP for `mcp-remote` bridges
+
+- **Files:** `container/agent-runner/src/mcp-transport.ts` (new: `parseMcpRemoteBridge`, `toNativeHttp`, `resolveRuntimeMcpServers`, `missingEnvRefs`), `src/config.ts` (patch #2 revised), `src/mcp-health.ts` (`type: 'http'` servers are probeable: URL + all declared headers; `ParsedMcpRemote.headers`), `src/index.ts` (declared servers → `resolveRuntimeMcpServers` → provider + per-turn gate), tests `src/mcp-transport.test.ts` (new, 16 cases), `src/config.test.ts` +3, `src/mcp-health.test.ts` +5.
+- **Summary:** Two changes on the same seam — what the runner hands the Claude runtime as `mcpServers`. **(a)** `${VAR}` references are passed through as written (the CLI expands them from its own env; see patch #2 revised). **(b)** A stdio `npx [-y] mcp-remote <url> … --header "Authorization: Bearer ${VAR}"` server is rewritten to the runtime's native form `{ type: 'http', url, headers, timeout }` when the endpoint answers the boot probe's plain-POST `initialize` (Streamable-HTTP handshake) — the runtime then connects itself: no bridge child process, no header in any argv, no `npx` argv in `/home/node/.npm/_logs`. Anything but the canonical bridge form (OAuth, `--transport sse-*`, ports, logging, `node …/mcp-remote`) keeps the bridge it declared. A required bridge that fails the probe still halts the boot (unchanged); an optional one (`required: false`) falls back to the bridge. Native `type: 'http'` servers declared directly are now probed/gated like bridges (they were silently un-probed before).
+- **Why (measured 2026-12-26):** the exposure incident of 2026-12-25 left three channels in the transcripts, all in the runner's own plumbing: env dumps; `ps` lines — `claude … --mcp-config {…Authorization:Bearer <value>…}` (expanded by patch #2) and its child `mcp-remote … --header Authorization:Bearer <value>`; `git remote -v`. The CLI was tested in the agent image (2.1.321, throwaway container, values factices): `${VAR}` is expanded natively in `headers` and in `args`, inline and via file; native HTTP against the real chain `claude mcp list` → both servers `✔ Connected`, MCP SDK client → `roosync_dashboard list` OK (18 tools, 39 644 o) and sk-agent `diagnostics` OK (14 tools), and an unset variable yields `Missing environment variables: MCP_PROXY_BEARER` + 401 instead of a literal. Per-server `timeout` is honoured on `--mcp-config` servers regardless of transport ("Per-server tool-call timeout in milliseconds…", CLI 2.1.321).
+- **Exit condition:** upstream stops shipping the `mcp-remote` bridge as the default remote form in its skills (or makes the runner-side expansion unnecessary at the source), AND container.json `type: 'http'` servers are health-gated upstream.
+- **Validation:** `tsc --noEmit` (container tsconfig) clean; `bun test --isolate` in the agent image with the worktree `src` mounted → 791 pass / 45 skip / 0 fail / 0 error (836 tests). Post-deploy proof (prod): boot log `native HTTP transport (mcp-remote bridge not spawned)` ×2, `ps -eo args` inside the bot container → 0 secret value, next review tour writes its dashboard posts.
+- **Lines:** ~120 source (incl. doc comments) + ~230 test.
 
 ---
 
