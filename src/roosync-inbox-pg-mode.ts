@@ -64,15 +64,7 @@ export const CHANNEL_PG_PRIMARY_ENV = 'UNIFIED_STORE_CHANNEL_PG_PRIMARY';
 export type PgFlagState = 'on' | 'off' | 'default';
 
 /** Every spelling an operator writes when they mean "off" (RSM `pg-flags.ts`). */
-const EXPLICIT_OFF_VALUES: ReadonlySet<string> = new Set([
-  '0',
-  'false',
-  'off',
-  'no',
-  'n',
-  'disable',
-  'disabled',
-]);
+const EXPLICIT_OFF_VALUES: ReadonlySet<string> = new Set(['0', 'false', 'off', 'no', 'n', 'disable', 'disabled']);
 
 /**
  * Resolve one unified-store flag VALUE to its three states (RSM's
@@ -145,4 +137,3 @@ export function resolvePgMode(input: PgGateInput): PgModeDecision {
     reason: `PostgreSQL is the write surface (${DUAL_WRITE_ENV}=${dualWrite}, ${CHANNEL_READ_PG_ENV}=${channelRead}, ${CHANNEL_PG_PRIMARY_ENV}=${channelPrimary})`,
   };
 }
-

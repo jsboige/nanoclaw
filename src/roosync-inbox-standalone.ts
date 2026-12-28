@@ -70,12 +70,7 @@ const EXPECTED_TARGETS = new Set<string>(
 //
 // The gate itself lives in `roosync-inbox-pg-mode.ts`: the watcher follows the
 // WRITE side — it must see what RSM wrote (see that module's header).
-const RSM_ENV_KEYS = [
-  CHANNEL_READ_PG_ENV,
-  CHANNEL_PG_PRIMARY_ENV,
-  DUAL_WRITE_ENV,
-  PG_URL_ENV,
-] as const;
+const RSM_ENV_KEYS = [CHANNEL_READ_PG_ENV, CHANNEL_PG_PRIMARY_ENV, DUAL_WRITE_ENV, PG_URL_ENV] as const;
 
 /**
  * The unified-store flags as the watcher sees them: the process environment
@@ -84,9 +79,7 @@ const RSM_ENV_KEYS = [
  * without a restart — the invariant RSM's own gates carry.
  */
 function pgGateInput(): Record<string, string | undefined> {
-  const rsm: Record<string, string | undefined> = RSM_ENV_DIR
-    ? readEnvFile([...RSM_ENV_KEYS], RSM_ENV_DIR)
-    : {};
+  const rsm: Record<string, string | undefined> = RSM_ENV_DIR ? readEnvFile([...RSM_ENV_KEYS], RSM_ENV_DIR) : {};
   const input: Record<string, string | undefined> = {};
   for (const key of RSM_ENV_KEYS) input[key] = process.env[key] || rsm[key];
   return input;
@@ -191,8 +184,7 @@ function saveState(state: WatcherState): void {
 
 const state = loadState();
 let processedIds = new Set(Array.isArray(state.ids) ? state.ids.slice(-PROCESSED_MAX) : []);
-let pgSince: string | null =
-  typeof state.pgSince === 'string' && state.pgSince.length > 0 ? state.pgSince : null;
+let pgSince: string | null = typeof state.pgSince === 'string' && state.pgSince.length > 0 ? state.pgSince : null;
 let stateDirty = false;
 
 /**
@@ -298,44 +290,25 @@ function ensurePgSince(): string {
  * machines this watcher serves that were written to PG while it ran
  * file-only. They are NOT replayed; this line is the trace of what was left
  * out, so a sender can be told and can resend.
+ *
+ * A failed listing throws to the caller's handler: the poll is retried, the
+ * cutover stays pending, and the listing happens on a later cycle.
  */
-async function logCutoverSkipped(
-  pool: Pool,
-  machines: string[],
-  from: string,
-  to: string,
-): Promise<void> {
-  const rows: Array<{
-    id: string;
-    from_machine: string;
-    from_workspace: string | null;
-    to_machine: string;
-    to_workspace: string | null;
-    created_at: string;
-  }> = [];
-  try {
-    const result = await pool.query(
-      `SELECT id, from_machine, from_workspace, to_machine, to_workspace, created_at
+async function logCutoverSkipped(pool: Pool, machines: string[], from: string, to: string): Promise<void> {
+  const result = await pool.query(
+    `SELECT id, from_machine, from_workspace, to_machine, to_workspace, created_at
        FROM roosync_messages
-       WHERE to_machine = ANY($1::text[])
-         AND created_at > $2 AND created_at <= $3
-         AND status <> 'destroyed'
-       ORDER BY created_at ASC
-       LIMIT 50`,
-      [machines, from, to],
-    );
-    rows.push(...result.rows);
-  } catch (err) {
-    log('warn', {
-      msg: 'pg cutover — could not list the rows left behind',
-      err: err instanceof Error ? err.message : String(err),
-    });
-    return;
-  }
+      WHERE to_machine = ANY($1::text[])
+        AND created_at > $2 AND created_at <= $3
+        AND status <> 'destroyed'
+      ORDER BY created_at ASC
+      LIMIT 50`,
+    [machines, from, to],
+  );
   log('info', {
     msg: 'pg cutover — rows not replayed',
-    count: rows.length,
-    rows: rows.map((row) => ({
+    count: result.rows.length,
+    rows: result.rows.map((row) => ({
       id: row.id,
       from: row.from_workspace ? `${row.from_machine}:${row.from_workspace}` : row.from_machine,
       to: row.to_workspace ? `${row.to_machine}:${row.to_workspace}` : row.to_machine,
@@ -365,8 +338,7 @@ async function pollPgOnce(): Promise<void> {
   // PG cutover instant — nothing older than either is ever replayed. The
   // horizon keeps moving, so the bound stops mattering three days after the
   // cutover and the read window never grows past the file scan's own.
-  const cutoff =
-    new Date(since).getTime() > new Date(horizon).getTime() ? since : horizon;
+  const cutoff = new Date(since).getTime() > new Date(horizon).getTime() ? since : horizon;
 
   let rows: Array<{
     id: string;
@@ -398,8 +370,8 @@ async function pollPgOnce(): Promise<void> {
     // Once, after the cutover and only once PG answers: the trace of what the
     // cutover leaves out. A poll that fails keeps it pending.
     if (pgCutoverPending) {
-      pgCutoverPending = false;
       await logCutoverSkipped(pool, machines, horizon, since);
+      pgCutoverPending = false;
     }
   } catch (err) {
     log('error', {
