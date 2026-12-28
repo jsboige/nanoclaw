@@ -4,6 +4,13 @@ import path from 'path';
 import { Pool } from 'pg';
 
 import { readEnvFile } from './env.js';
+import {
+  CHANNEL_PG_PRIMARY_ENV,
+  CHANNEL_READ_PG_ENV,
+  DUAL_WRITE_ENV,
+  PG_URL_ENV,
+  resolvePgMode,
+} from './roosync-inbox-pg-mode.js';
 
 const env = readEnvFile([
   'ROOSYNC_SHARED_PATH',
@@ -31,6 +38,10 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 
 const CUTOFF_DAYS = 3;
 const PROCESSED_MAX = 500;
+// The PG cutover grace: the watcher starts reading PG from an instant. A row
+// created a few milliseconds before it — a send transaction still in flight at
+// that instant — must not fall in the gap between "not replayed" and "read".
+const CUTOVER_GRACE_MS = 10_000;
 
 const INBOX_DIR = path.join(SHARED, 'messages', 'inbox');
 const CORRUPT_ARCHIVE_DIR = path.join(SHARED, 'messages', 'inbox', '.archive', 'corrupt');
@@ -49,25 +60,36 @@ const EXPECTED_TARGETS = new Set<string>(
   ),
 );
 
-// #4131 B7 — PG read path. When the shared RSM .env turns the unified store on
-// (UNIFIED_STORE_CHANNEL_READ_PG=1, or PG_PRIMARY=1 which implies it — same
-// gate as roosync-channel-read.ts in RSM), DMs from flipped machines land only
-// in PG `roosync_messages`, never as inbox files. The file scan stays on as a
-// transition fallback: senders flip per machine, so files keep arriving until
-// the whole fleet is PG-primary, and `processedIds` dedups the overlap (a
-// message present in both places is injected once).
+// PG read path. Since the unified-store cutover the channel is written
+// PG-primary BY DEFAULT on a seat that holds a PostgreSQL URL (RSM
+// `roosync-channel-write.ts`: a committed PG-primary insert SKIPS the GDrive
+// file writes) — DMs from flipped seats land only in PG `roosync_messages`,
+// never as inbox files. The file scan stays on as the fallback for a seat that
+// writes to GDrive only, and `processedIds` dedups the overlap (a message
+// present in both places is injected once).
+//
+// The gate itself lives in `roosync-inbox-pg-mode.ts`: the watcher follows the
+// WRITE side — it must see what RSM wrote (see that module's header).
 const RSM_ENV_KEYS = [
-  'UNIFIED_STORE_CHANNEL_READ_PG',
-  'UNIFIED_STORE_CHANNEL_PG_PRIMARY',
-  'UNIFIED_STORE_PG_URL',
+  CHANNEL_READ_PG_ENV,
+  CHANNEL_PG_PRIMARY_ENV,
+  DUAL_WRITE_ENV,
+  PG_URL_ENV,
 ] as const;
 
-function resolvePgMode(): { enabled: boolean; url: string } {
-  const rsm = RSM_ENV_DIR ? readEnvFile([...RSM_ENV_KEYS], RSM_ENV_DIR) : {};
-  const flag = process.env.UNIFIED_STORE_CHANNEL_READ_PG || rsm.UNIFIED_STORE_CHANNEL_READ_PG;
-  const primary = process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY || rsm.UNIFIED_STORE_CHANNEL_PG_PRIMARY;
-  const url = process.env.UNIFIED_STORE_PG_URL || rsm.UNIFIED_STORE_PG_URL || '';
-  return { enabled: (flag === '1' || primary === '1') && url.length > 0, url };
+/**
+ * The unified-store flags as the watcher sees them: the process environment
+ * first, then the shared RSM .env (the fleet flips them per machine, not in
+ * this repo's .env). Read at every call, so a config reload flips the gate
+ * without a restart — the invariant RSM's own gates carry.
+ */
+function pgGateInput(): Record<string, string | undefined> {
+  const rsm: Record<string, string | undefined> = RSM_ENV_DIR
+    ? readEnvFile([...RSM_ENV_KEYS], RSM_ENV_DIR)
+    : {};
+  const input: Record<string, string | undefined> = {};
+  for (const key of RSM_ENV_KEYS) input[key] = process.env[key] || rsm[key];
+  return input;
 }
 
 let pgPool: Pool | null = null;
@@ -124,26 +146,40 @@ function computeCutoffPrefix(now: Date, days: number): string {
   return `msg-${y}${m}${d}`;
 }
 
-function loadProcessed(): Set<string> {
+/**
+ * The watcher's durable state: the ids it already injected, and the instant
+ * from which it reads PostgreSQL.
+ */
+type WatcherState = {
+  ids?: string[];
+  /**
+   * The PG cutover instant — the first time this watcher saw PG enabled.
+   * Rows created before it are NOT replayed: they were addressed to the bot
+   * while the watcher ran file-only, and replaying them now would re-run work
+   * that is already done. The instant is persisted, so a restart does not
+   * replay them either.
+   */
+  pgSince?: string;
+};
+
+function loadState(): WatcherState {
   try {
-    if (!fs.existsSync(STATE_FILE)) return new Set();
-    const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')) as {
-      ids?: string[];
-    };
-    if (Array.isArray(parsed.ids)) return new Set(parsed.ids.slice(-PROCESSED_MAX));
+    if (!fs.existsSync(STATE_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')) as WatcherState;
+    if (parsed && typeof parsed === 'object') return parsed;
   } catch (err) {
     log('warn', {
       msg: 'failed to load state',
       err: err instanceof Error ? err.message : String(err),
     });
   }
-  return new Set();
+  return {};
 }
 
-function saveProcessed(ids: Set<string>): void {
+function saveState(state: WatcherState): void {
   try {
     const tmp = `${STATE_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ ids: [...ids] }, null, 2));
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
     fs.renameSync(tmp, STATE_FILE);
   } catch (err) {
     log('error', {
@@ -153,7 +189,40 @@ function saveProcessed(ids: Set<string>): void {
   }
 }
 
-let processedIds = loadProcessed();
+const state = loadState();
+let processedIds = new Set(Array.isArray(state.ids) ? state.ids.slice(-PROCESSED_MAX) : []);
+let pgSince: string | null =
+  typeof state.pgSince === 'string' && state.pgSince.length > 0 ? state.pgSince : null;
+let stateDirty = false;
+
+/**
+ * Remember one id the watcher has already handled — injected, or dismissed
+ * because it was not addressed to a target this watcher serves — and mark the
+ * state for saving.
+ */
+function noteProcessed(id: string): void {
+  processedIds.add(id);
+  stateDirty = true;
+}
+
+/**
+ * Persist the injected ids (capped) and the PG cutover instant — but only
+ * when something changed.
+ *
+ * Called from BOTH paths: the file scan and the PG read inject messages, and
+ * an id that is not persisted comes back after a restart — the PG path is the
+ * primary one now, so its ids must reach the state file even when the inbox
+ * directory is unreachable (the file scan then returns early).
+ */
+function persistState(): void {
+  if (!stateDirty) return;
+  stateDirty = false;
+  if (processedIds.size > PROCESSED_MAX) {
+    const sorted = [...processedIds].sort();
+    processedIds = new Set(sorted.slice(-PROCESSED_MAX));
+  }
+  saveState({ ids: [...processedIds], ...(pgSince ? { pgSince } : {}) });
+}
 let missingDirLogged = false;
 let stopped = false;
 
@@ -200,21 +269,104 @@ function deliverToIpc(msg: InboxMessage, source: string): boolean {
   }
 }
 
+/** True between the cutover and the first poll that lists the rows left behind. */
+let pgCutoverPending = false;
+
 /**
- * One PG poll cycle (#4131 B7). Reads recent `roosync_messages` rows addressed
- * to any machine this watcher serves, filters by the same EXPECTED_TARGETS set
- * as the file path, and injects unseen ones through the same IPC write.
- * Mirrors RSM's roosync-channel-read gate: PG failure logs and waits for the
- * next cycle (the file scan below still runs as the transition fallback).
+ * The PG cutover instant — set once, the first time this watcher sees PG
+ * enabled, and persisted. Rows created before it are NOT replayed: they were
+ * addressed to the bot while this watcher ran file-only, and replaying them
+ * now would re-run work that is already done (a restart does not replay them
+ * either — the instant is persisted). The one-time listing of what was left
+ * behind is raised by `pgCutoverPending`.
+ */
+function ensurePgSince(): string {
+  if (pgSince) return pgSince;
+  pgSince = new Date(Date.now() - CUTOVER_GRACE_MS).toISOString();
+  pgCutoverPending = true;
+  stateDirty = true;
+  log('info', {
+    msg: 'pg cutover',
+    pgSince,
+    note: 'rows addressed to the watcher created before this instant are not replayed',
+  });
+  return pgSince;
+}
+
+/**
+ * Log the rows the cutover leaves behind: the messages addressed to the
+ * machines this watcher serves that were written to PG while it ran
+ * file-only. They are NOT replayed; this line is the trace of what was left
+ * out, so a sender can be told and can resend.
+ */
+async function logCutoverSkipped(
+  pool: Pool,
+  machines: string[],
+  from: string,
+  to: string,
+): Promise<void> {
+  const rows: Array<{
+    id: string;
+    from_machine: string;
+    from_workspace: string | null;
+    to_machine: string;
+    to_workspace: string | null;
+    created_at: string;
+  }> = [];
+  try {
+    const result = await pool.query(
+      `SELECT id, from_machine, from_workspace, to_machine, to_workspace, created_at
+       FROM roosync_messages
+       WHERE to_machine = ANY($1::text[])
+         AND created_at > $2 AND created_at <= $3
+         AND status <> 'destroyed'
+       ORDER BY created_at ASC
+       LIMIT 50`,
+      [machines, from, to],
+    );
+    rows.push(...result.rows);
+  } catch (err) {
+    log('warn', {
+      msg: 'pg cutover — could not list the rows left behind',
+      err: err instanceof Error ? err.message : String(err),
+    });
+    return;
+  }
+  log('info', {
+    msg: 'pg cutover — rows not replayed',
+    count: rows.length,
+    rows: rows.map((row) => ({
+      id: row.id,
+      from: row.from_workspace ? `${row.from_machine}:${row.from_workspace}` : row.from_machine,
+      to: row.to_workspace ? `${row.to_machine}:${row.to_workspace}` : row.to_machine,
+      createdAt: row.created_at,
+    })),
+  });
+}
+
+/**
+ * One PG poll cycle. Reads recent `roosync_messages` rows addressed to any
+ * machine this watcher serves, filters by the same EXPECTED_TARGETS set as the
+ * file path, and injects unseen ones through the same IPC write. The gate is
+ * the seat's WRITE side (`roosync-inbox-pg-mode.ts`), not RSM's read gate. A
+ * PG failure logs and waits for the next cycle (the file scan below still
+ * runs as the fallback).
  */
 async function pollPgOnce(): Promise<void> {
-  const { enabled, url } = resolvePgMode();
+  const { enabled, url } = resolvePgMode(pgGateInput());
   if (!enabled) return;
 
   const machines = [...new Set([...EXPECTED_TARGETS].map((t) => t.split(':')[0]))];
   if (machines.length === 0) return;
 
-  const cutoff = new Date(Date.now() - CUTOFF_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const horizon = new Date(Date.now() - CUTOFF_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const since = ensurePgSince();
+  // The LATER of the two bounds wins: the file-scan horizon (3 days), and the
+  // PG cutover instant — nothing older than either is ever replayed. The
+  // horizon keeps moving, so the bound stops mattering three days after the
+  // cutover and the read window never grows past the file scan's own.
+  const cutoff =
+    new Date(since).getTime() > new Date(horizon).getTime() ? since : horizon;
 
   let rows: Array<{
     id: string;
@@ -243,6 +395,12 @@ async function pollPgOnce(): Promise<void> {
       [machines, cutoff],
     );
     rows = result.rows;
+    // Once, after the cutover and only once PG answers: the trace of what the
+    // cutover leaves out. A poll that fails keeps it pending.
+    if (pgCutoverPending) {
+      pgCutoverPending = false;
+      await logCutoverSkipped(pool, machines, horizon, since);
+    }
   } catch (err) {
     log('error', {
       msg: 'pg inbox query failed; will retry next cycle',
@@ -269,11 +427,14 @@ async function pollPgOnce(): Promise<void> {
     };
 
     if (!msg.to || !EXPECTED_TARGETS.has(msg.to)) {
-      processedIds.add(id);
+      noteProcessed(id);
       continue;
     }
-    if (deliverToIpc(msg, 'pg')) processedIds.add(id);
+    // A failed IPC write leaves the id unprocessed: the row is retried on the
+    // next cycle, for as long as it stays inside the read window.
+    if (deliverToIpc(msg, 'pg')) noteProcessed(id);
   }
+  persistState();
 }
 
 function pollOnce(): void {
@@ -319,7 +480,7 @@ function pollOnce(): void {
         file: f,
         err: err instanceof Error ? err.message : String(err),
       });
-      processedIds.add(id);
+      noteProcessed(id);
       continue;
     }
 
@@ -331,27 +492,23 @@ function pollOnce(): void {
       // it forever (parse-fail is deterministic, retrying is wasted IO and
       // log noise). Archive preserves the file for offline inspection.
       archiveCorrupt(full, f, err);
-      processedIds.add(id);
+      noteProcessed(id);
       continue;
     }
 
     if (!msg || !msg.id || !msg.to || !msg.from) {
-      processedIds.add(id);
+      noteProcessed(id);
       continue;
     }
     if (!EXPECTED_TARGETS.has(msg.to)) {
-      processedIds.add(id);
+      noteProcessed(id);
       continue;
     }
 
-    if (deliverToIpc(msg, f)) processedIds.add(id);
+    if (deliverToIpc(msg, f)) noteProcessed(id);
   }
 
-  if (processedIds.size > PROCESSED_MAX) {
-    const sorted = [...processedIds].sort();
-    processedIds = new Set(sorted.slice(-PROCESSED_MAX));
-  }
-  saveProcessed(processedIds);
+  persistState();
 }
 
 function archiveCorrupt(fullPath: string, filename: string, err: unknown): void {
@@ -406,6 +563,7 @@ async function loop(): Promise<void> {
   setTimeout(() => void loop(), POLL_MS);
 }
 
+const pgMode = resolvePgMode(pgGateInput());
 log('info', {
   msg: 'started',
   inboxDir: INBOX_DIR,
@@ -415,7 +573,9 @@ log('info', {
   ipcDir: IPC_MESSAGES_DIR,
   processedLoaded: processedIds.size,
   rsmEnvDir: RSM_ENV_DIR || '(none — file-only mode)',
-  pgMode: resolvePgMode().enabled ? 'on' : 'off (flag/URL absent from RSM env)',
+  pgMode: pgMode.enabled ? 'on' : 'off',
+  pgModeReason: pgMode.reason,
+  pgSince: pgSince ?? '(not yet — set at the first PG poll)',
 });
 
 process.on('SIGINT', () => {

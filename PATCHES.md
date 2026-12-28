@@ -272,6 +272,7 @@ If none works, document the patch here with justification.
 
 - **Commits:** `c2372a9` (PR #16, restore TS source) + recurring hardening (PR #19, UTF-8 logs + corrupt JSON archive)
 - **File:** `src/roosync-inbox-standalone.ts` + `scripts/service/start-roosync-watcher.ps1`
+- **Revision (2026-12-28, PATCH #58):** the watcher's PG read path now follows the seat's WRITE side (`src/roosync-inbox-pg-mode.ts`) — the stale read-flag rule left the bot blind for seven weeks. See #58.
 - **Summary:** Standalone Node process watching `data/ipc/roosync-inbox/messages/` for incoming cross-machine messages. Triggered by host-sweep AND independently as a Windows service so cluster messages are picked up even when the main host is down.
 - **Why:** v2's "everything is messages" philosophy moved RooSync ops to the `roo-state-manager` HTTP MCP. But our cluster also has 6 machines pushing files into a shared dir as a fallback path when the MCP chain is unhealthy. Removing the standalone watcher would lose the fallback channel — confirmed bidirectional intercom verification in PR #20 depends on this path.
 - **Exit condition:** Either (a) upstream brings back equivalent inbox polling, or (b) we deprecate the file-shared inbox in favor of an MCP-only message channel and remove this watcher AND the corresponding RooSync flow.
@@ -544,6 +545,19 @@ If none works, document the patch here with justification.
 - **Exit condition:** upstream stops shipping the `mcp-remote` bridge as the default remote form in its skills (or makes the runner-side expansion unnecessary at the source), AND container.json `type: 'http'` servers are health-gated upstream.
 - **Validation:** `tsc --noEmit` (container tsconfig) clean; `bun test --isolate` in the agent image with the worktree `src` mounted → 791 pass / 45 skip / 0 fail / 0 error (836 tests). Post-deploy proof (prod): boot log `native HTTP transport (mcp-remote bridge not spawned)` ×2, `ps -eo args` inside the bot container → 0 secret value, next review tour writes its dashboard posts.
 - **Lines:** ~120 source (incl. doc comments) + ~230 test.
+
+---
+
+### 58. Inbox watcher: read PostgreSQL by default — the seat's WRITE side
+
+- **Files:** `src/roosync-inbox-pg-mode.ts` (new: `resolvePgMode`, `pgFlagState`, `isPgUrl`, the four unified-store flag names), `src/roosync-inbox-standalone.ts` (the gate call, the PG cutover cursor + the one-time listing of the rows it leaves out, `pgSince` in the state file, ids persisted from the PG path), tests `src/roosync-inbox-pg-mode.test.ts` (new, 10 cases).
+- **Summary:** The watcher decided to read PostgreSQL with `UNIFIED_STORE_CHANNEL_READ_PG === '1' || UNIFIED_STORE_CHANNEL_PG_PRIMARY === '1'` — a rule that went STALE when the unified store turned the channel PG-primary BY DEFAULT (RSM #4131): on such a seat a committed PG insert SKIPS the GDrive file writes (`roosync-channel-write.ts:107-131`), so the message exists only in `roosync_messages`. The watcher now reads PG exactly when the seat WRITES PG — RSM's own `isChannelPgWritable()` (`roosync-channel-write.ts:47-55`): a usable PG URL and the dual-write kill-switch not explicitly off. The READ-side flags (`CHANNEL_READ_PG`, `CHANNEL_PG_PRIMARY`) do NOT close it: RSM's read kill-switch does not stop RSM from writing to PG, so obeying it would blind the watcher exactly where the file stopped being written. The file scan stays on as the fallback for a GDrive-only seat.
+- **Why (measured 2026-12-28 on ai-01):** the watcher's last `ipc file written` was **2026-10-11T16:43:07Z** — seven weeks without a DM reaching the bot. The shared inbox held 14 files, **0** addressed to the watcher's three targets (the file scan was alive and finding nothing). PostgreSQL held 19 rows for those targets, 4 of them recent (30/11, 14/12, 17/12, 28/12 06:10:07Z) — none injected. Reported by the coordinator lane (`myia-ai-01:roo-extensions`, inbox `ai01-nanoclaw-pgmode-20261228a`).
+- **Cutover:** the first PG poll fixes a persisted cutover instant; rows addressed to the watcher that were created BEFORE it are not replayed (they were written while the watcher was blind, and replaying them would re-run work already done) — they are listed once in the watcher log (`pg cutover — rows not replayed`), so a sender can be told and resend. The file-scan horizon (3 days) still bounds the window; the cutover floor only matters for its first three days.
+- **Validation:** 10/10 unit tests (the gate's truth table, including the measured ai-01 state); host `tsc --noEmit` clean; sandbox run against the real PG with an isolated cwd and IPC dir — `pgMode: on`, the cutover listing (1 row not replayed), and a real PG row injected as an IPC file with `source: "pg"`, its id persisted.
+- **Out of scope:** the same stale gate sits in every seat's watcher (this file is fork code deployed on the six machines) — each seat pulls the fork to get the fix.
+- **Exit condition:** the cluster drops the file-based inbox entirely — then the watcher is PG-only and the fallback scan goes away with it.
+- **Lines:** ~150 source (incl. doc comments) + ~90 test.
 
 ---
 
