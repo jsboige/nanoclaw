@@ -94,6 +94,19 @@ async function getPgPool(url: string): Promise<Pool> {
   // max:1 — a sidecar poller needs one connection; a bigger pool just holds
   // slots the RSM server may need (B11b keeps a reserve for G: reads).
   pgPool = new Pool({ connectionString: url, max: 1 });
+  // [PATCH-myia #59] An idle client whose connection drops (PostgreSQL
+  // restart, network blip) emits 'error' on the pool. Without a listener that
+  // event is unhandled and kills the process (measured 2026-12-29 against the
+  // real PG: "terminating connection due to administrator command" ended the
+  // node process), and the task has no supervisor: the watcher would stay down
+  // until its next logon start. Log it; the next poll reconnects (a failed
+  // query already drops and rebuilds the pool).
+  pgPool.on('error', (err: unknown) => {
+    log('error', {
+      msg: 'pg idle client error; the next poll reconnects',
+      err: err instanceof Error ? err.message : String(err),
+    });
+  });
   pgPoolUrl = url;
   return pgPool;
 }

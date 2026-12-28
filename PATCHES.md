@@ -273,6 +273,7 @@ If none works, document the patch here with justification.
 - **Commits:** `c2372a9` (PR #16, restore TS source) + recurring hardening (PR #19, UTF-8 logs + corrupt JSON archive)
 - **File:** `src/roosync-inbox-standalone.ts` + `scripts/service/start-roosync-watcher.ps1`
 - **Revision (2026-12-28, PATCH #58):** the watcher's PG read path now follows the seat's WRITE side (`src/roosync-inbox-pg-mode.ts`) — the stale read-flag rule left the bot blind for seven weeks. See #58.
+- **Revision (2026-12-29, PATCH #59):** the launcher no longer dies on the watcher's first stderr line, and the PG pool carries an idle-client error listener. See #59.
 - **Summary:** Standalone Node process watching `data/ipc/roosync-inbox/messages/` for incoming cross-machine messages. Triggered by host-sweep AND independently as a Windows service so cluster messages are picked up even when the main host is down.
 - **Why:** v2's "everything is messages" philosophy moved RooSync ops to the `roo-state-manager` HTTP MCP. But our cluster also has 6 machines pushing files into a shared dir as a fallback path when the MCP chain is unhealthy. Removing the standalone watcher would lose the fallback channel — confirmed bidirectional intercom verification in PR #20 depends on this path.
 - **Exit condition:** Either (a) upstream brings back equivalent inbox polling, or (b) we deprecate the file-shared inbox in favor of an MCP-only message channel and remove this watcher AND the corresponding RooSync flow.
@@ -558,6 +559,18 @@ If none works, document the patch here with justification.
 - **Out of scope:** the same stale gate sits in every seat's watcher (this file is fork code deployed on the six machines) — each seat pulls the fork to get the fix.
 - **Exit condition:** the cluster drops the file-based inbox entirely — then the watcher is PG-only and the fallback scan goes away with it.
 - **Lines:** ~150 source (incl. doc comments) + ~90 test.
+
+---
+
+### 59. Inbox watcher launcher: a stderr line must not kill the watcher
+
+- **Files:** `scripts/service/start-roosync-watcher.ps1` (the node call: `$ErrorActionPreference = 'Continue'` around it only, each stderr record rendered as plain text, node's exit code propagated as the task result), `src/roosync-inbox-standalone.ts` (`pool.on('error')` in `getPgPool`).
+- **Summary:** The watcher reports its errors on stderr by design (`log('error', …)` → `process.stderr.write`) and retries on the next cycle. Under Windows PowerShell 5.1, `& node … 2>&1` turns each stderr line into an ErrorRecord, and the launcher's `$ErrorActionPreference = 'Stop'` made the FIRST one a terminating error: the pipeline was torn down, node was killed, the task ended with a non-zero result, the line never reached the log — and nothing restarted the task (logon trigger only; the scheduler's restart-on-failure covers launch failures, not a non-zero exit).
+- **Why (measured 2026-12-29 on ai-01):** first reboot since #58 put the watcher on PostgreSQL. The watcher started at 22:59:19Z (2026-12-28), before PostgreSQL was up; at 23:35Z the task was `Ready` with `LastTaskResult = 1`, its launcher pid was gone and the log stopped at `started` — the bot's DM intake was blind again until a manual `Start-ScheduledTask` at 23:39:01Z (PG mode reads from a persisted cursor, so no row was lost).
+- **Validation:** the launcher's pipeline shape reproduced in isolation under Windows PowerShell 5.1.26100 (the interpreter of the hidden-launcher VBS): the current shape stopped on the first stderr line (`RemoteException`, exit -1, node killed, log held only the stdout line); the fixed shape ran to the end with the stderr line in the log and node's exit code preserved. The idle-client error reproduced against the real PostgreSQL from a throwaway script: without a listener the event is an uncaught exception; with the listener the process survives and the next query succeeds. Host `tsc --noEmit` clean.
+- **Out of scope:** a supervisor that restarts the task after a non-zero exit (a real crash still ends the watcher until the next logon — but its trace is now in the log).
+- **Exit condition:** the launcher stops running under Windows PowerShell 5.1 (PowerShell 7.2+ no longer wraps native stderr in ErrorRecords), or the task definition gains a restart-on-non-zero-exit supervisor.
+- **Lines:** ~20 launcher (incl. comments) + ~12 source.
 
 ---
 
