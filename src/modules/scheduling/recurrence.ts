@@ -139,21 +139,7 @@ export async function handleRecurrence(inDb: InboundMailbox, session: Session): 
         sessionId: session.id,
       });
     } catch (err) {
-      // [PATCH-myia #34-adjacent] A cron string that can't parse never fixes
-      // itself — upstream's bare log means the malformed series re-throws on
-      // every sweep tick. Clearing the recurrence stops the every-tick spam
-      // and lets the agent see the failure once (observed: "0 21-5 * * *"
-      // re-threw every minute for ~16h, blocking the night shift). Carried
-      // fix, proposed upstream as nanocoai/nanoclaw#3247.
-      try {
-        inDb.clearRecurrence(msg.id);
-      } catch (clearErr) {
-        log.error('Failed to clear malformed recurrence after parse error', {
-          messageId: msg.id,
-          err: clearErr,
-        });
-      }
-      log.error('Cleared malformed recurrence after parse failure', {
+      log.error('Failed to compute next recurrence', {
         messageId: msg.id,
         recurrence: msg.recurrence,
         err,

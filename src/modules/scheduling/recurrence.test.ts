@@ -98,40 +98,6 @@ describe('handleRecurrence', () => {
     expect(new Date(follow.process_after).getTime()).toBeGreaterThan(Date.now());
   });
 
-  // [PATCH-myia #34-adjacent] carried fix — malformed cron must be cleared,
-  // not re-thrown on every sweep tick (upstream PR nanocoai/nanoclaw#3247).
-  it('clears recurrence when cron expression is malformed (no infinite re-error)', async () => {
-    const db = freshDb();
-    insertTaskRow(db, {
-      id: 'task-bad',
-      seriesId: 'task-bad',
-      processAfter: '2020-01-01T00:00:00.000Z',
-      // Invalid: cron-parser rejects ranges where min > max ("21-5" should be
-      // split into "21-23,0-5"). Real-world reproducer from Apr 30 incident.
-      recurrence: '0 21-5 * * *',
-      content: JSON.stringify({ prompt: 'night shift' }),
-    });
-    db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-bad'`).run();
-
-    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
-
-    const row = db.prepare(`SELECT id, status, recurrence FROM messages_in WHERE id='task-bad'`).get() as {
-      id: string;
-      status: string;
-      recurrence: string | null;
-    };
-    // Recurrence cleared so the next tick won't pick this row up again.
-    expect(row.recurrence).toBeNull();
-    // No follow-up row created — recurrence was unparseable.
-    const count = (db.prepare(`SELECT COUNT(*) AS c FROM messages_in`).get() as { c: number }).c;
-    expect(count).toBe(1);
-
-    // Idempotent: a second tick should be a no-op.
-    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
-    const countAfter = (db.prepare(`SELECT COUNT(*) AS c FROM messages_in`).get() as { c: number }).c;
-    expect(countAfter).toBe(1);
-  });
-
   it('interprets the cron expression in TIMEZONE, not UTC (the v1 regression)', async () => {
     const db = freshDb();
     insertTaskRow(db, {
