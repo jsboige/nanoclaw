@@ -574,6 +574,19 @@ If none works, document the patch here with justification.
 
 ---
 
+### 60. Boot-time MCP halt: one notice per incident
+
+- **Files:** `container/agent-runner/src/health-alert.ts` (new: `failureSignature`, `decideHealthAlert`, the state file read/write/clear, `DEFAULT_HEALTH_ALERT_REMINDER_MS` = 6 h), `container/agent-runner/src/index.ts` (the boot-time fail-fast: the decision is taken before the write, `clearHealthAlertState()` on a healthy chain), tests `container/agent-runner/src/health-alert.test.ts` (new, 13 cases).
+- **Summary:** the boot-time check halts the container when a required MCP remote is down, and the host respawns it, which re-checks. Every boot is a fresh process, so the in-memory throttle of the per-turn notice (`BLOCKED_NOTICE_THROTTLE_MS` in poll-loop.ts) cannot see the boots before it: each failing boot wrote its own `🛑 Agent halted`. The decision now lives in the session workspace, next to the heartbeat (`/workspace/.mcp-health-alert.json`; `NANOCLAW_HEALTH_ALERT_STATE_PATH` relocates it): the first failing boot of an incident notifies; later boots with the SAME failure set (same servers, same reasons) stay silent; after 6 h a still-failing chain reminds, saying how many boots stayed silent; a different failure set notifies at once; a recovered chain clears the state, so the next incident notifies at once.
+- **Why (measured 2026-12-28 on ai-01):** the host restarted at 22:58:51Z while the MCP chain was not up yet — seven containers spawned and halted between 23:01:22Z and 23:01:35Z, and seven notices reached the owner DM (`platformMsgId` 8143…8149): six for `sk-agent (HTTP 404)`, one for `roo-state-manager (ECONNRESET)`. Asked by the coordinator lane (`myia-ai-01:roo-extensions`, on `workspace-nanoclaw` 29/12 01:41Z): one wake per health incident instead of seven conversations.
+- **Fail-open:** an absent, torn or unwritable state file notifies — the pre-patch behavior. Nothing is ever suppressed on a read or write failure.
+- **Validation:** 13/13 unit tests (signature order-independence; first boot emits; same incident suppresses; the window is anchored on the notice, not on the last boot; the reminder after 6 h carries the suppressed count; a changed failure set emits; state round-trip, torn and malformed files read as absent; a failed write is reported, not thrown). Container `tsc --noEmit` clean, run in the agent image with the worktree sources; `bun test --isolate` 801 pass / 45 skip / 2 fail — the same two as the unmodified base (`a timed-out script takes its children down with it`).
+- **Out of scope:** a recovery notice when the chain comes back (the state is cleared silently — the container that works is the signal); the per-turn `🛑 BLOCKED` notice, which keeps its in-memory throttle.
+- **Exit condition:** upstream gives the boot-time halt a cross-boot throttle, or the host stops respawning a halted container without backoff.
+- **Lines:** ~120 source (incl. doc comments) + ~150 test.
+
+---
+
 ## Deferred / not yet applied
 
 ### 7. Per-MCP tool timeout
