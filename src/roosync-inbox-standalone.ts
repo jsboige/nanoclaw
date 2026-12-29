@@ -11,6 +11,7 @@ import {
   PG_URL_ENV,
   resolvePgMode,
 } from './roosync-inbox-pg-mode.js';
+import { PG_POLL_DEADLINE_MS, PG_POOL_END_GRACE_MS, pgPoolOptions, raceDeadline } from './roosync-inbox-pg-timeout.js';
 
 const env = readEnvFile([
   'ROOSYNC_SHARED_PATH',
@@ -93,7 +94,10 @@ async function getPgPool(url: string): Promise<Pool> {
   if (pgPool) await pgPool.end().catch(() => {});
   // max:1 — a sidecar poller needs one connection; a bigger pool just holds
   // slots the RSM server may need (B11b keeps a reserve for G: reads).
-  pgPool = new Pool({ connectionString: url, max: 1 });
+  // [PATCH-myia #62] The two timeouts are not optional: node-postgres defaults
+  // them to none, and on 2026-12-29 13:34Z a connect that never completed left
+  // this watcher alive, `Running`, and silent for two hours and a half.
+  pgPool = new Pool(pgPoolOptions(url));
   // [PATCH-myia #59] An idle client whose connection drops (PostgreSQL
   // restart, network blip) emits 'error' on the pool. Without a listener that
   // event is unhandled and kills the process (measured 2026-12-29 against the
@@ -111,11 +115,22 @@ async function getPgPool(url: string): Promise<Pool> {
   return pgPool;
 }
 
-async function dropPgPool(): Promise<void> {
+async function dropPgPool(only?: Pool | null): Promise<void> {
+  // [PATCH-myia #62] A poll that was abandoned by the deadline reports its own
+  // failure later; it must not take down the pool the next cycle built.
+  if (only !== undefined && pgPool !== only) return;
   const pool = pgPool;
   pgPool = null;
   pgPoolUrl = '';
-  if (pool) await pool.end().catch(() => {});
+  if (!pool) return;
+  // [PATCH-myia #62] `end()` waits for a checked-out client, and a client stuck
+  // in a connect or a query keeps it waiting forever — the same silent stop,
+  // one call later. The client timeouts tear that connection down; this only
+  // decides how long the poll loop waits for it.
+  await Promise.race([
+    pool.end().catch(() => {}),
+    new Promise<void>((resolve) => setTimeout(() => resolve(), PG_POOL_END_GRACE_MS).unref?.()),
+  ]);
 }
 const IPC_MESSAGES_DIR = path.join(DATA_DIR, 'ipc', MAIN_GROUP_FOLDER, 'messages');
 const STATE_FILE = path.join(DATA_DIR, 'roosync-inbox-processed.json');
@@ -366,8 +381,10 @@ async function pollPgOnce(): Promise<void> {
     created_at: string;
     tags: string[] | null;
   }>;
+  let usedPool: Pool | null = null;
   try {
     const pool = await getPgPool(url);
+    usedPool = pool;
     const result = await pool.query(
       `SELECT id, from_machine, from_workspace, to_machine, to_workspace,
               subject, body, priority, status, created_at, tags
@@ -391,7 +408,7 @@ async function pollPgOnce(): Promise<void> {
       msg: 'pg inbox query failed; will retry next cycle',
       err: err instanceof Error ? err.message : String(err),
     });
-    await dropPgPool();
+    await dropPgPool(usedPool ?? undefined);
     return;
   }
 
@@ -529,12 +546,21 @@ function archiveCorrupt(fullPath: string, filename: string, err: unknown): void 
 
 async function loop(): Promise<void> {
   if (stopped) return;
-  try {
-    await pollPgOnce();
-  } catch (err) {
+  // [PATCH-myia #62] Backstop for a PG poll that never comes back: the pool's
+  // own timeouts normally reject first (same catch, same continuation). If a
+  // path slips past them, the deadline drops the pool and the cycle goes on —
+  // the watcher may deliver late, it must not stop.
+  const pgOutcome = await raceDeadline(pollPgOnce(), PG_POLL_DEADLINE_MS);
+  if (pgOutcome.timedOut) {
+    log('error', {
+      msg: 'pg poll exceeded its deadline; dropping the pool, the cycle continues',
+      deadlineMs: PG_POLL_DEADLINE_MS,
+    });
+    await dropPgPool();
+  } else if (pgOutcome.error !== undefined) {
     log('error', {
       msg: 'pg poll loop error',
-      err: err instanceof Error ? err.message : String(err),
+      err: pgOutcome.error instanceof Error ? pgOutcome.error.message : String(pgOutcome.error),
     });
   }
   try {

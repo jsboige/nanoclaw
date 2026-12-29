@@ -633,6 +633,19 @@ If none works, document the patch here with justification.
 
 ---
 
+### 62. Inbox watcher: a PostgreSQL call that never returns must not silence the watcher
+
+- **Files:** `src/roosync-inbox-pg-timeout.ts` (new: the four deadlines, `pgPoolOptions`, `raceDeadline`), `src/roosync-inbox-standalone.ts` (the pool carries the connect and query timeouts; `dropPgPool` bounds its own wait and spares a newer pool; the PG poll cycle runs under a deadline), tests `src/roosync-inbox-pg-timeout.test.ts` (new, 8 cases).
+- **Summary:** the watcher read PostgreSQL with a pool built as `new Pool({ connectionString: url, max: 1 })` — node-postgres defaults BOTH the connection attempt and the query to **no timeout**. A connect that never completes therefore never rejects, `await pool.query(...)` never returns, the poll loop awaits it forever, and the watcher is dead while looking alive: the task still reads `Running`, the node process is alive, the log simply stops. The fix is three deadlines from the inside out: `connectionTimeoutMillis` (10 s — a connect that has not completed is aborted, so the pending query REJECTS into the existing catch, which logs "pg inbox query failed; will retry next cycle" and the loop continues), `query_timeout` (30 s — a query the server never answers is cancelled), and a deadline around the whole PG poll cycle (60 s — the backstop: the pool is dropped and the cycle goes on). `pool.end()` waits for a checked-out client, so it got its own 2 s grace; and a poll abandoned by the deadline must not take down the pool the NEXT cycle built (`dropPgPool(only)`).
+- **Why (measured 2026-12-29 on ai-01):** the reboot at 13:32:31Z left the watcher's journal writing `pg inbox query failed; will retry next cycle err=connect ECONNREFUSED 127.0.0.1:5433` every 15 s until 13:34:25Z — and then **nothing for two hours and a half**, while PostgreSQL was up and the bot's DMs were not delivered. The task read `Running` and the node process was alive: the poll loop had stopped, awaiting a promise that never settled. Docker's port proxy accepts the TCP connection to `127.0.0.1:5433` before PostgreSQL itself accepts it, so the connect hangs instead of failing — the ECONNREFUSED lines stop exactly when the proxy comes up.
+- **Reproduction of the mechanism (measured, throwaway script):** a TCP listener that accepts and never answers (what the Docker proxy does while PostgreSQL starts) — before the patch, `pool.query` was **still pending after 15 s**; with the patch it **rejected after 10 011 ms** ("Connection terminated due to connection timeout"), which the existing catch turns into a retry on the next cycle.
+- **Validation:** 8/8 unit tests for the new module (the timeouts are carried, the value and error paths, the never-settling work, and a late rejection of abandoned work never becoming an unhandled rejection) + the 10 of #58 re-run; host `tsc --noEmit` clean; ESLint 0 errors on the touched files (the 10 `no-catch-all` warnings of that file are pre-existing); prettier clean.
+- **Out of scope:** a supervisor that restarts the watcher task (the launcher of #59 still leaves a real crash dead until the next logon start); a backoff on the 15 s retry cadence; the file-scan path, which is synchronous and cannot hang.
+- **Exit condition:** node-postgres ships non-zero default timeouts (it does not), or the cluster drops the watcher entirely (the bot reads its inbox itself).
+- **Lines:** ~95 source (incl. doc comments) + ~90 test + ~30 in the watcher.
+
+---
+
 ## Deferred / not yet applied
 
 ### 7. Per-MCP tool timeout
