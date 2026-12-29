@@ -27,6 +27,13 @@ import { trustGatewayCaForChromium } from './browser-trust.js';
 import { loadConfig } from './config.js';
 import { clearStaleProcessingAcks } from './db/container-state.js';
 import { touchHeartbeat } from './heartbeat.js';
+import {
+  clearHealthAlertState,
+  decideHealthAlert,
+  failureSignature,
+  readHealthAlertState,
+  writeHealthAlertState,
+} from './health-alert.js';
 import { writeMessageOut } from './db/messages-out.js';
 import { getTaskSeriesId } from './db/session-routing.js';
 import { buildSystemPromptAddendum, getAllDestinations } from './destinations.js';
@@ -164,27 +171,51 @@ async function main(): Promise<void> {
     if (failed.length > 0) {
       const failList = formatFailures(failed);
       log(`FATAL: required MCP server(s) unreachable: ${failList}`);
-      try {
-        const dests = getAllDestinations();
-        const dest = dests[0];
-        if (dest) {
-          const platformId = dest.type === 'channel' ? dest.platformId! : dest.agentGroupId!;
-          const channelType = dest.type === 'channel' ? dest.channelType! : 'agent';
-          writeMessageOut({
-            id: `health-alert-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-            kind: 'chat',
-            platform_id: platformId,
-            channel_type: channelType,
-            content: JSON.stringify({
-              text: `🛑 Agent halted: required MCP server(s) unreachable.\n\n${failList}\n\nThe container will exit and the host will retry. If the chain stays down, manual repair is required (see watchdog log on the host).`,
-            }),
-          });
+      // [PATCH-myia #60] One notice per incident. Each failing boot is a fresh
+      // process, so the in-memory throttle of the per-turn notice
+      // (poll-loop.ts) cannot see the boots before it: a chain still down at
+      // host start produced one 🛑 per respawn — seven owner conversations in
+      // 35 s (2026-12-28 23:01Z, ai-01). The decision is persisted next to the
+      // heartbeat; a still-failing chain re-alerts after the reminder window.
+      const decision = decideHealthAlert(readHealthAlertState(), failureSignature(failed), Date.now());
+      writeHealthAlertState(decision.state);
+      if (decision.action === 'suppress') {
+        log(
+          `Health alert suppressed — same incident, failing boot ${decision.state.count}; ` +
+            `first notice sent ${new Date(decision.state.at).toISOString()}`,
+        );
+      } else {
+        try {
+          const dests = getAllDestinations();
+          const dest = dests[0];
+          if (dest) {
+            const platformId = dest.type === 'channel' ? dest.platformId! : dest.agentGroupId!;
+            const channelType = dest.type === 'channel' ? dest.channelType! : 'agent';
+            const reminder =
+              decision.suppressed > 0
+                ? `\n\nReminder: ${decision.suppressed} further restart(s) since the first notice at ${new Date(
+                    decision.previousAt!,
+                  ).toISOString()}.`
+                : '';
+            writeMessageOut({
+              id: `health-alert-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              kind: 'chat',
+              platform_id: platformId,
+              channel_type: channelType,
+              content: JSON.stringify({
+                text: `🛑 Agent halted: required MCP server(s) unreachable.\n\n${failList}${reminder}\n\nThe container will exit and the host will retry. If the chain stays down, manual repair is required (see watchdog log on the host).`,
+              }),
+            });
+          }
+        } catch (err) {
+          log(`Failed to write health alert: ${err instanceof Error ? err.message : String(err)}`);
         }
-      } catch (err) {
-        log(`Failed to write health alert: ${err instanceof Error ? err.message : String(err)}`);
       }
       process.exit(1);
     }
+    // The chain is healthy: the incident (if any) is over — the next one
+    // notifies at once.
+    clearHealthAlertState();
     log('All required MCP remotes healthy.');
   }
 
