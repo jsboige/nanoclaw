@@ -15,6 +15,8 @@ import type Database from 'better-sqlite3';
 import { nextEvenSeq } from './session-db.js';
 import { createTaskInboundRecord } from '../model.js';
 import type { TaskWrite } from '../model.js';
+import type { TaskUpdate } from '../types.js';
+export type { TaskUpdate } from '../types.js';
 
 /**
  * Insert one pending task occurrence. `seriesId` is the series join key — equal
@@ -78,13 +80,6 @@ export function deleteTask(db: Database.Database, taskId: string): number {
     .changes;
 }
 
-export interface TaskUpdate {
-  prompt?: string;
-  script?: string | null;
-  recurrence?: string | null;
-  processAfter?: string;
-}
-
 // Defensive: a row's `content` column has TEXT affinity, but SQLite uses
 // manifest typing (per-row), and historical bugs (or a foreign writer) can
 // leave a row stored as BLOB. better-sqlite3 surfaces that as Buffer; bun:sqlite
@@ -120,7 +115,8 @@ export function updateTask(db: Database.Database, taskId: string, update: TaskUp
 
   const setProcessAfter = update.processAfter !== undefined;
   const setRecurrence = update.recurrence !== undefined;
-  const mergeContent = update.prompt !== undefined || update.script !== undefined;
+  const mergeContent =
+    update.prompt !== undefined || update.script !== undefined || update.scheduleTimezone !== undefined;
 
   const tx = db.transaction(() => {
     for (const row of rows) {
@@ -130,6 +126,7 @@ export function updateTask(db: Database.Database, taskId: string, update: TaskUp
         const parsed = JSON.parse(rowText) as Record<string, unknown>;
         if (update.prompt !== undefined) parsed.prompt = update.prompt;
         if (update.script !== undefined) parsed.script = update.script;
+        if (update.scheduleTimezone !== undefined) parsed.scheduleTimezone = update.scheduleTimezone;
         content = JSON.stringify(parsed);
       }
 

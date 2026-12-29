@@ -25,7 +25,12 @@ import {
   MAX_CONCURRENT_CONTAINERS,
   TIMEZONE,
 } from './config.js';
-import { CONTAINER_PLUGINS_DIR, materializeContainerJson } from './container-config.js';
+import {
+  CONTAINER_PLUGINS_DIR,
+  materializeContainerJson,
+  resolveSessionTimezone,
+  type ResolvedSessionTimezone,
+} from './container-config.js';
 import { passthroughEnv } from './env-passthrough.js';
 import { getAllContainerConfigs, getContainerConfig } from './db/container-configs.js';
 import { updateContainerConfigScalars } from './db/container-configs.js';
@@ -503,6 +508,11 @@ async function spawnContainer(session: Session): Promise<void> {
   // the config object, threaded through provider resolution, buildMounts,
   // and buildContainerArgs so we don't re-read.
   const containerConfig = await materializeContainerJson(agentGroup.id);
+  const sessionTimezone = await resolveSessionTimezone({
+    ...mailboxKey,
+    threadId: session.thread_id,
+    messagingGroupId: session.messaging_group_id,
+  });
   // Not awaited: a rebuild can take minutes, and callers (the sweep, inbound
   // routing) wait on this spawn. This container may start on the old image;
   // the next spawn gets the new one.
@@ -556,6 +566,7 @@ async function spawnContainer(session: Session): Promise<void> {
       containerName,
       mounts,
       containerConfig,
+      sessionTimezone,
       contribution,
       gateway,
       mailboxEnvironment,
@@ -1433,6 +1444,7 @@ export interface ComposeSessionSpecInput {
   containerName: string;
   mounts: VolumeMount[];
   containerConfig: import('./container-config.js').ContainerConfig;
+  sessionTimezone?: ResolvedSessionTimezone;
   contribution: ProviderContainerContribution;
   /**
    * The gateway provider's typed per-session contribution. No argv-shaped
@@ -1466,8 +1478,10 @@ export function composeSessionSpec(input: ComposeSessionSpecInput): SessionSpec 
   const { agentGroup, session, containerName, mounts, containerConfig, contribution, gateway, mailboxEnvironment } =
     input;
 
+  const { sessionTimezone } = input;
   const env: Record<string, string> = {
-    TZ: containerConfig.timezone ?? TIMEZONE,
+    TZ: (sessionTimezone ? sessionTimezone.timezone : containerConfig.timezone) ?? TIMEZONE,
+    NANOCLAW_TIMEZONE_SOURCE: sessionTimezone?.source ?? (containerConfig.timezone ? 'group' : 'install'),
     ...mailboxEnvironment,
   };
   // [PATCH-myia #1/#6/#38/#44/#39] Host env passthrough — single source of
