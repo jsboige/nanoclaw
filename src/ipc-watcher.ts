@@ -63,9 +63,9 @@ export function startIpcWatcher(): void {
     } catch (err) {
       log.error('IPC watcher loop error', { err });
     }
-    if (!stopped) timer = setTimeout(loop, POLL_INTERVAL_MS);
+    if (!stopped) timer = setTimeout(() => void loop(), POLL_INTERVAL_MS);
   };
-  timer = setTimeout(loop, POLL_INTERVAL_MS);
+  timer = setTimeout(() => void loop(), POLL_INTERVAL_MS);
 }
 
 export function stopIpcWatcher(): void {

@@ -574,4 +574,4 @@ process.on('SIGTERM', () => {
   process.exit(0);
 });
 
-loop();
+void loop();

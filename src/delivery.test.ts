@@ -361,7 +361,7 @@ describe('deliverSessionMessages — retry and permanent failure', () => {
     // misses (future regression, new code path), the delivery layer treats
     // "message to react not found" as success — the target message is gone,
     // the reaction is cosmetic, no point burning the retry budget.
-    seedAgentAndChannel();
+    await seedAgentAndChannel();
     const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
     insertOutbound('ag-1', session.id, 'out-reaction-gone');
 
