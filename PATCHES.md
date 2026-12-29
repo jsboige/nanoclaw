@@ -620,6 +620,15 @@ If none works, document the patch here with justification.
 - **Exit condition:** upstream gives the boot-time halt a cross-boot throttle, or the host stops respawning a halted container without backoff.
 - **Lines:** ~120 source (incl. doc comments) + ~150 test.
 
+### 61. ESLint enters upstream CI: the promise rules for registry- and payload-owned files become warnings
+
+- **Files:** `eslint.config.js` (an override block for `src/channels/telegram.ts`, `src/channels/telegram-pairing.test.ts`, `src/gateway-providers/onecli-files.ts`), `src/channels/chat-sdk-bridge.ts` (an unused import dropped), `src/channels/cli.ts` (the deliberately-unused `socketPath()` gets an explicit disable), `src/delivery.test.ts` and `src/host-sweep.test.ts` (an `await` on a sync helper), `src/ipc-watcher.ts` (the async poll loop is scheduled through a `void` callback), `src/roosync-inbox-standalone.ts` (the top-level `loop()` marked `void`).
+- **Summary:** upstream #4689 added an ESLint step to the `checks` job. The fork was never linted before and carries 20 findings upstream's own tree does not: 9 in fork-side code, 11 in files the fork does not own — the channel adapters `/add-<channel>` copies from the registry branch, and the OneCLI provider payload `/add-onecli` copies. The 9 fork-side findings are fixed inline, without changing behavior; the other 11 are reported as warnings on those paths only, because a fix written into a copied file is overwritten by the next skill refresh and the gate would go red again on the next `/update-skills`.
+- **Why:** with the lint step in CI, the `checks` job — green on `main` before this sync — would be red on every fork PR. That breaks the fork's merge criterion ("no new failing job vs the baseline") and erases the signal of the whole CI matrix.
+- **Real bug found, reported not patched:** `src/channels/telegram.ts:171` — `if (!hasAnyOwner())`, where `hasAnyOwner()` is `async` (`src/modules/permissions/db/user-roles.ts:76`). A Promise is always truthy, so the condition is always false and the pairing interceptor's **owner promotion never fires**. Correcting it grants a role in the bot's pairing path — a security-relevant behavior change, not a lint fix — so it is left to upstream's registry branch, in a change of its own.
+- **Validation:** `eslint src/` → **0 errors** (267 warnings, all upstream's own `no-catch-all` / `no-explicit-any`); `tsc --noEmit` (host) clean; `format:check` clean; the touched test files re-run in both worktrees: 8 failures on each side (the same Windows-only ones), the merge passing 9 more tests than `main`.
+- **Exit condition:** the registry branch and the OneCLI payload are lint-clean under these rules — then the override block can be dropped.
+
 ---
 
 ## Deferred / not yet applied

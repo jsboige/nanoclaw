@@ -77,6 +77,7 @@ const CLI_DEFAULTS: ChannelDefaults = {
 // the shared getCliSocketPath() seam (\\.\pipe\… on win32) at the call sites
 // below; this local socketPath() is upstream's Unix default, retained to
 // minimize divergence though it's unused on this fork.
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- [PATCH-myia #29] kept to mirror upstream
 function socketPath(): string {
   return path.join(DATA_DIR, 'cli.sock');
 }
